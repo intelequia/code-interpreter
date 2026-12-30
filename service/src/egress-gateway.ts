@@ -41,6 +41,7 @@ import { httpMetricsMiddleware } from './middleware/httpMetrics';
 import { injectTraceHeaders, shutdownTelemetry, traceHttpRequest } from './telemetry';
 import { isValidId } from './utils';
 import logger from './logger';
+import { checkDefaults } from './defaults';
 import { parseBoundedContentLength } from './http-limits';
 import { validateEgressGatewayHardenedConfig } from './secure-startup';
 import { isOpaqueObjectContentDisposition } from './file-metadata';
@@ -50,6 +51,7 @@ import { isSupportedBridgeArtifactName } from '../../packages/code/src/protocol'
 export const app: Express = express();
 app.disable('x-powered-by');
 validateEgressGatewayHardenedConfig();
+checkDefaults({ warn: (message) => logger.warn(message) });
 app.use(traceHttpRequest('codeapi.egress_gateway.request'));
 app.use(httpMetricsMiddleware);
 
@@ -363,7 +365,7 @@ app.get('/health', readiness);
 app.get('/ready', readiness);
 app.get('/metrics', metricsHandler);
 
-app.post('/internal/egress-grants', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { payload?: unknown; claims?: unknown };
     if (!body || typeof body !== 'object' || !body.payload || !body.claims) {
@@ -417,7 +419,7 @@ async function restoreInternalSandboxResult(args: {
   return args.res.status(200).json({ result: restored });
 }
 
-app.post('/internal/egress-grants/restore-result', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/restore-result', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { result?: unknown; egressGrantToken?: string };
     if (!body?.result || typeof body.egressGrantToken !== 'string') {
@@ -433,7 +435,7 @@ app.post('/internal/egress-grants/restore-result', express.json({ limit: env.HTT
   }
 });
 
-app.post('/internal/egress-grants/:grantId/restore-result', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/:grantId/restore-result', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { result?: unknown; egressGrantToken?: string };
     if (!body?.result || typeof body.egressGrantToken !== 'string') {
@@ -450,7 +452,7 @@ app.post('/internal/egress-grants/:grantId/restore-result', express.json({ limit
   }
 });
 
-app.post('/internal/egress-grants/revoke', express.json({ limit: env.HTTP_JSON_LIMIT }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/revoke', requireConfiguredInternalServiceAuth, express.json({ limit: env.HTTP_JSON_LIMIT }), async (req, res) => {
   try {
     const body = req.body as { reason?: unknown; egressGrantToken?: unknown };
     if (typeof body?.egressGrantToken !== 'string') {
@@ -469,7 +471,7 @@ app.post('/internal/egress-grants/revoke', express.json({ limit: env.HTTP_JSON_L
   }
 });
 
-app.post('/internal/egress-grants/:grantId/revoke', express.json({ limit: '16kb' }), requireConfiguredInternalServiceAuth, async (req, res) => {
+app.post('/internal/egress-grants/:grantId/revoke', requireConfiguredInternalServiceAuth, express.json({ limit: '16kb' }), async (req, res) => {
   try {
     const reason = typeof req.body?.reason === 'string' ? req.body.reason : 'completed';
     await revokeEgressLedger(req.params.grantId, reason);
@@ -544,7 +546,7 @@ app.get('/sessions/:sessionHandle/objects', async (req, res) => {
         `/sessions/${encodeURIComponent(sessionId)}/objects`,
         '?detail=normalized',
       ),
-      { headers: injectTraceHeaders(internalServiceHeaders({ Accept: 'application/json' })) },
+      { redirect: 'error', headers: injectTraceHeaders(internalServiceHeaders({ Accept: 'application/json' })) },
     );
     if (!upstream.ok) {
       return pipeFetchResponse(upstream, res);
@@ -638,7 +640,7 @@ app.post('/input-manifest', express.json({ limit: '4mb' }), async (req, res) => 
       controller.signal.throwIfAborted();
       const upstream = await fetch(forwardUrl(env.EGRESS_GATEWAY_FILE_SERVER_URL,
         `/sessions/${encodeURIComponent(sessionId)}/objects/${encodeURIComponent(objectId)}/metadata`),
-      { headers: injectTraceHeaders(internalServiceHeaders()), signal: controller.signal });
+      { redirect: 'error', headers: injectTraceHeaders(internalServiceHeaders()), signal: controller.signal });
       if (!upstream.ok) {
         await upstream.body?.cancel();
         // Recheck failures individually through the existing retry/classification path.
@@ -668,7 +670,7 @@ app.get('/sessions/:sessionHandle/objects/:objectHandle/metadata', async (req, r
     await recordEgressRead(grant);
     const upstream = await fetch(forwardUrl(env.EGRESS_GATEWAY_FILE_SERVER_URL,
       `/sessions/${encodeURIComponent(sessionId)}/objects/${encodeURIComponent(object.id)}/metadata`),
-    { headers: injectTraceHeaders(internalServiceHeaders()) });
+    { redirect: 'error', headers: injectTraceHeaders(internalServiceHeaders()) });
     if (!upstream.ok) return pipeFetchResponse(upstream, res);
     return res.json(inputMetadata(await upstream.json(), grant, sessionId, object.id));
   } catch (error) {
@@ -694,7 +696,7 @@ app.get('/sessions/:sessionHandle/objects/:objectHandle', async (req, res) => {
         env.EGRESS_GATEWAY_FILE_SERVER_URL,
         `/sessions/${encodeURIComponent(sessionId)}/objects/${encodeURIComponent(object.id)}`,
       ),
-      { headers: injectTraceHeaders(internalServiceHeaders(expectedVersion ? { 'X-CodeAPI-Input-Version': expectedVersion } : {})) },
+      { redirect: 'error', headers: injectTraceHeaders(internalServiceHeaders(expectedVersion ? { 'X-CodeAPI-Input-Version': expectedVersion } : {})) },
     );
     const headerOverrides = isOpaqueObjectContentDisposition(
       upstream.headers.get('content-disposition'),
@@ -750,6 +752,7 @@ app.put('/sessions/:sessionHandle/objects/:fileId', async (req, res) => {
       ),
       {
         method: 'PUT',
+        redirect: 'error',
         headers,
         body: req as unknown as BodyInit,
         duplex: 'half',
@@ -784,8 +787,8 @@ app.post('/tool-call', async (req, res) => {
     if (!executionId || !callId || !opaqueCallbackToken) {
       /* Generic 404 so a sandbox attacker probing paths cannot tell that
        * `/tool-call` is the live route by reading the error body. The
-       * body and headers must MATCH the tool-call socket proxy's own 404
-       * for unknown paths (see api/src/tool-call-socket-proxy.ts) byte-
+       * body and headers must match the generic unknown-route response
+       * for unknown paths byte-
        * for-byte — case included — otherwise the sandbox can still
        * fingerprint the real route by comparing response shapes. */
       logger.warn(
@@ -832,6 +835,7 @@ app.post('/tool-call', async (req, res) => {
       await recordEgressToolCall(callback.grant_id, executionId);
       const upstream = await fetch(forwardUrl(env.EGRESS_GATEWAY_TOOL_CALL_SERVER_URL, '/tool-call'), {
         method: 'POST',
+        redirect: 'error',
         headers: {
           ...injectTraceHeaders(),
           'Content-Type': req.header('content-type') ?? 'application/json',
@@ -847,6 +851,7 @@ app.post('/tool-call', async (req, res) => {
     await recordEgressToolCall(callback.grant_id, executionId);
     const upstream = await fetch(forwardUrl(env.EGRESS_GATEWAY_TOOL_CALL_SERVER_URL, '/tool-call'), {
       method: 'POST',
+      redirect: 'error',
       headers: {
         ...injectTraceHeaders(),
         'Content-Type': req.header('content-type') ?? 'application/json',

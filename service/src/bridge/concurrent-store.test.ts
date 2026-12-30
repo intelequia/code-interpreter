@@ -110,8 +110,24 @@ test('committed results retain the root fence until cleanup, including receipt e
     status: 'rejected' as const,
     error: 'fixture',
   };
-  await store.settle(workerId, assignment.assignmentId, intent);
-  await pending;
+  await store.settle(workerId, assignment.assignmentId, {
+    protocolVersion: BRIDGE_PROTOCOL_VERSION,
+    incarnationId,
+    generation: assignment.generation,
+    leaseToken: assignment.leaseToken,
+    status: 'fulfilled',
+    result: {
+      protocolVersion: BRIDGE_PROTOCOL_VERSION,
+      operation: 'read_file',
+      workspaceId: 'a',
+      path: 'file.txt',
+      content: 'fixture',
+      startLine: 1,
+      endLine: 1,
+      truncated: false,
+    },
+  });
+  await expect(pending).resolves.toMatchObject({ status: 'fulfilled' });
   const fenceKey = (
     await redis.keys(
       `codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`,
@@ -160,7 +176,7 @@ test('late quarantine after confirmed cleanup cannot fence a newer assignment', 
     undefined,
     0,
   ))!;
-  await store.settle(
+  await expect(store.settle(
     workerId,
     assignment.assignmentId,
     {
@@ -174,7 +190,7 @@ test('late quarantine after confirmed cleanup cannot fence a newer assignment', 
     undefined,
     undefined,
     true,
-  );
+  )).rejects.toMatchObject({ code: 'ASSIGNMENT_FENCED' });
   await settle(next);
   await expect(second).resolves.toMatchObject({ status: 'rejected' });
 });
@@ -355,6 +371,51 @@ test('same-root work waits while another root progresses', async () => {
   await settle(second!);
   await settle(third!);
   await Promise.all([nextA, b]);
+});
+
+test('a long same-root queue allowance does not extend slot or assignment TTLs', async () => {
+  await register();
+  const active = dispatch('a');
+  const activeAssignment = await store.lease(
+    workerId, incarnationId, 1000, undefined, undefined, 0,
+  );
+  const controller = new AbortController();
+  const queued = store.dispatchWorkspaceTool({
+    workerId,
+    signal: controller.signal,
+    deadlineAtMs: Date.now() + 300_000,
+    executionTimeoutMs: 305_000,
+    request: { protocolVersion: 1, operation: 'read_file', workspaceId: 'a', path: 'second.txt' },
+  });
+  void queued.catch(() => undefined);
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  await settle(activeAssignment!);
+  await active;
+
+  const assignment = await store.lease(
+    workerId, incarnationId, 1000, undefined, undefined, 0,
+  );
+  if (assignment == null) {
+    controller.abort();
+    await queued.catch(() => undefined);
+    throw new Error('Queued request was not leased');
+  }
+  expect(assignment.request).toMatchObject({ path: 'second.txt' });
+  try {
+    const expiresAtMs = Date.parse(assignment.expiresAt);
+    const slotExpiresAtMs = Number(await redis.hget(
+      `codeapi:bridge:v1:worker:${workerId}:workspace-slots`, 'e:0',
+    ));
+    expect(slotExpiresAtMs).toBeGreaterThan(expiresAtMs + 28_000);
+    expect(slotExpiresAtMs).toBeLessThan(expiresAtMs + 32_000);
+    const assignmentTtlMs = await redis.pttl(`codeapi:bridge:v1:assignment:${assignment.assignmentId}`);
+    const remainingMs = expiresAtMs - Date.now();
+    expect(assignmentTtlMs).toBeGreaterThan(remainingMs + 28_000);
+    expect(assignmentTtlMs).toBeLessThan(remainingMs + 32_000);
+  } finally {
+    await settle(assignment);
+    await queued;
+  }
 });
 
 test('conversation worktrees on one source use independent capacity lanes', async () => {
@@ -631,4 +692,75 @@ test('post-settlement fences are authenticated, idempotent, and invalidated by r
   ))!;
   await settle(nextAssignment);
   await next;
+});
+
+for (const mode of ['validated', 'invalid', 'external finalizer'] as const) {
+  test(`cleanup without the original dispatch waiter: ${mode}`, async () => {
+    await register();
+    // Pause only the API caller, not the replica handling worker settlements.
+    const caller = store as unknown as { waitForSettlement: (...args: unknown[]) => Promise<unknown> };
+    const wait = caller.waitForSettlement;
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { resume = resolve; });
+    caller.waitForSettlement = async (...args) => {
+      await paused;
+      return wait.apply(store, args);
+    };
+    const pending = mode === 'external finalizer'
+      ? store.dispatch({
+          workerId,
+          signal: new AbortController().signal,
+          deadlineAtMs: Date.now() + 3000,
+          body: {} as never,
+          headers: {},
+          workspaceRequest: {
+            protocolVersion: BRIDGE_PROTOCOL_VERSION,
+            operation: 'read_file', workspaceId: 'a', path: 'file.txt',
+          },
+          finalize: async () => { throw new Error('external finalization failed'); },
+        })
+      : dispatch('a');
+    void pending.catch(() => undefined);
+    try {
+      const replica = new RedisBridgeStore(redis, 60, 1000, 2);
+      const assignment = (await replica.lease(workerId, incarnationId, 1000, undefined, undefined, 0))!;
+      const { assignmentId, leaseToken, generation } = assignment;
+      await replica.acknowledgeLease(workerId, incarnationId, assignmentId, generation, leaseToken);
+      const owner = { protocolVersion: BRIDGE_PROTOCOL_VERSION, incarnationId, generation, leaseToken };
+      await replica.settle(workerId, assignmentId, {
+        ...owner,
+        status: 'fulfilled',
+        result: {
+          protocolVersion: BRIDGE_PROTOCOL_VERSION,
+          operation: 'read_file',
+          workspaceId: 'a', path: mode === 'invalid' ? 'wrong.txt' : 'file.txt', content: 'fixture',
+          startLine: 1, endLine: 1, truncated: false,
+        },
+      });
+      const pattern = `codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`;
+      expect(await redis.keys(pattern)).toHaveLength(1);
+      await replica.confirmWorkspaceCleanup(workerId, assignmentId, {
+        ...owner, status: 'rejected', error: 'local cleanup confirmed',
+      });
+      expect(await redis.keys(pattern)).toHaveLength(mode === 'validated' ? 0 : 1);
+    } finally {
+      caller.waitForSettlement = wait;
+      resume();
+      if (mode === 'validated') await expect(pending).resolves.toMatchObject({ status: 'fulfilled' });
+      else await expect(pending).rejects.toThrow();
+    }
+  });
+}
+
+test('confirmed-stop recovery releases slot capacity but keeps the uncertain root fenced', async () => {
+  await register();
+  const pending = dispatch('a');
+  const running = (await store.lease(workerId, incarnationId, 1000, undefined, undefined, 0))!;
+  await store.acknowledgeLease(workerId, incarnationId, running.assignmentId, running.generation, running.leaseToken);
+  await store.recoverStoppedWorker(workerId, incarnationId);
+  await expect(pending).resolves.toMatchObject({ status: 'rejected' });
+  expect(await redis.exists(`codeapi:bridge:v1:worker:${workerId}:workspace-slots`)).toBe(0);
+  const fences = await redis.keys(`codeapi:bridge:v1:worker:${workerId}:workspace:*:quarantined`);
+  expect(fences).toHaveLength(1);
+  expect(await redis.get(fences[0])).toBe(`quarantined:${running.assignmentId}`);
 });

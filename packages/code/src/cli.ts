@@ -1,17 +1,35 @@
-#!/usr/bin/env node
+#!/bin/sh
+":"; // 2>/dev/null; command -v node >/dev/null 2>&1 && { node -e 'const [a, b] = process.versions.node.split("."); process.exit(a > 22 || (a == 22 && b >= 21) ? 0 : 1)' || ! command -v bun >/dev/null 2>&1; } && exec node "$0" "$@"; exec bun --no-env-file --config=/dev/null "$0" "$@"
+// The line above is shell and JavaScript at once: start on a supported Node, or on Bun when there is none.
+import './private-install-run.js';
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { realpath, stat } from 'node:fs/promises';
-import { basename, resolve, relative, isAbsolute, sep } from 'node:path';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, join, resolve, relative, isAbsolute, sep } from 'node:path';
 
-import { pairBridgeWorker } from './pairing.js';
+import { assertPairingAddress, pairBridgeWorker, readPairingCode } from './pairing.js';
+import { commandFailureLogLine } from './command-diagnostics.js';
+import { runSetupCommand } from './setup-cli.js';
+import { isManageCommand, runManageCommand } from './manage-cli.js';
+import { describeAccess } from './access.js';
+import { asOnlyWorker, WorkerStatusFile } from './worker-status.js';
+import { browserSetupProtectedPaths } from './browser-setup.js';
+import { assertPrivateStorageAncestors } from './private-storage.js';
+import { profileRunConfiguration } from './setup.js';
+import { assertWorkerProfileIsolation } from './worker-profile.js';
+import type { WorkerProfile } from './worker-profile.js';
 import { discoverProjects } from './projects.js';
 import { loadProjectRoots, projectRootArguments } from './project-roots.js';
+import { workerPath } from './service.js';
+import { acceptedRepositoryValues, bindRememberedRepositories } from './github-binding.js';
 import {
     loadCodeEnvironment,
     assertEnvironmentDefinitionsOutsideRoots,
     EnvironmentWorkspaceTools,
 } from './environment.js';
+import { prepareCodeEnvironment } from './environment-preparation.js';
+import { assertEnvironmentResourceIsolation } from './environment-resources.js';
+import { pruneDependencySnapshots } from './snapshot-lifecycle.js';
 import { startFileRelay } from './relay.js';
 import { DockerFileRelaySupervisor } from './relay-runtime.js';
 import {
@@ -21,23 +39,38 @@ import {
   defaultBridgeIdentityPath,
   defaultWorkspaceQuarantinePath,
   defaultWorkspacePath,
+  detachedWorkspaceMutationQuarantineDirectory,
   ensurePrivateWorkspaceDirectory,
   loadBridgeIdentity,
-  loadWorkspaceMutationQuarantine,
+  loadWorkspaceMutationQuarantines,
   saveBridgeIdentity,
   saveWorkspaceMutationQuarantine,
+  prepareEnvironmentPreparationDirectory,
 } from './storage.js';
-import { BridgeWorker } from './worker.js';
+import { BridgeWorker, WORKER_DRAIN_GRACE_MS } from './worker.js';
 import { LocalWorkspaceTools, SandboxWorkspaceTools } from './workspace.js';
+import { createWorkspaceFileImporter } from './workspace-import.js';
+import { repositoryInstructionsEnabled } from './instructions.js';
 import {
   DockerRuntimeSupervisor,
   EndpointRuntimeSupervisor,
 } from './runtime.js';
 import { RuntimeWorkspaceCommandSandbox } from './workspace-runtime.js';
 import { NativeProcessWorkspaceCommandSandbox } from './native-process.js';
-import { NativeWorkspaceCommandPool } from './native-pool.js';
+import { NativeWorkspaceCommandPool, detachedCommandsEnabled } from './native-pool.js';
+import { CommandSecretsKey, commandSecretsEnabled } from './secrets.js';
+import { commandResourcesEnabled } from './command-resources.js';
 import { GitWorktreeWorkspaceTools, internalWorkspaceId } from './workspace-instances.js';
+import { LaneGitWorkspaceTools, ownsGitMetadata, ownsLinkedWorktreeMetadata } from './lane-git.js';
+import { LINKED_WORKTREE_DIRECTORY, LinkedWorktreeWorkspaceTools, verifyLinkedWorktree } from './linked-worktrees.js';
+import { WorktreeLifecycle } from './worktree-lifecycle.js';
 import { GitWorktreeManager } from './worktrees.js';
+import {
+  WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+  WORKTREE_BUILD_RECLAIM_PERCENT,
+  WorktreeRetirementScheduler,
+  worktreeRetirementSettings,
+} from './worktree-retirement.js';
 import { captureWorkspaceRootIdentity } from './root-identity.js';
 import {
   resolveNativeSrtCommandPolicy,
@@ -49,7 +82,7 @@ import type { LocalWorkspaceConfig } from './workspace.js';
 import {
   GITHUB_ALLOWED_DOMAINS,
   GitHubAppCredentialProvider,
-  gitHubRepositoryForAdmittedDirectory,
+  gitHubRepositoryForCommand,
   gitHubRepositoryForDirectory,
   gitHubCommandCredentialEnvironment,
   gitHubMaskedCredentialVariables,
@@ -62,10 +95,12 @@ import type { RuntimeSupervisor } from './runtime.js';
 import type { GitHubCredentialProvider } from './github.js';
 import type { WorkspaceToolExecutor } from './workspace.js';
 import {
+  BRIDGE_WORKSPACE_IMPORT_FILE_DEFAULT_MAX_BYTES,
   BRIDGE_WORKSPACE_NAME_MAX_LENGTH,
   BridgeProtocolError,
     isValidBridgeWorkerCapabilities,
     isValidBridgeWorkerId,
+    isValidLinkedWorktreeName,
     workspaceIsolationKey,
 } from './protocol.js';
 
@@ -150,12 +185,14 @@ function nonEmpty(value: string | undefined): string | undefined {
   return value?.trim().length ? value : undefined;
 }
 
-function githubCredentials(): {
+function githubCredentials(args: string[]): {
   provider?: GitHubCredentialProvider;
   host: string;
   privateKeyPath?: string;
   mode?: 'app' | 'token';
   repositoryRouting?: boolean;
+  checkoutRouting?: boolean;
+  installationTokenScope?: boolean;
   policyIdentity: string;
 } {
   const token = nonEmpty(process.env.LIBRECHAT_CODE_GITHUB_TOKEN);
@@ -163,6 +200,13 @@ function githubCredentials(): {
   const installationId = nonEmpty(
     process.env.LIBRECHAT_CODE_GITHUB_INSTALLATION_ID,
   );
+  const routing =
+    option(args, '--github-repository-routing')?.trim().toLowerCase() ??
+    process.env.LIBRECHAT_CODE_GITHUB_REPOSITORY_ROUTING?.trim().toLowerCase() ??
+    'admitted';
+  if (routing !== 'admitted' && routing !== 'checkout') {
+    throw new Error('GitHub repository routing must be admitted or checkout');
+  }
   const privateKeyPath = nonEmpty(
     process.env.LIBRECHAT_CODE_GITHUB_PRIVATE_KEY_FILE,
   );
@@ -176,6 +220,23 @@ function githubCredentials(): {
   if (hasApp && token) {
     throw new Error(
       'Configure either GitHub App authentication or a GitHub token, not both',
+    );
+  }
+  if (routing === 'checkout' && (!hasApp || installationId)) {
+    throw new Error(
+      'Checkout GitHub repository routing requires a GitHub App without a fixed installation ID',
+    );
+  }
+  const tokenScope =
+    option(args, '--github-token-scope')?.trim().toLowerCase() ??
+    process.env.LIBRECHAT_CODE_GITHUB_TOKEN_SCOPE?.trim().toLowerCase() ??
+    'repository';
+  if (tokenScope !== 'repository' && tokenScope !== 'installation') {
+    throw new Error('GitHub token scope must be repository or installation');
+  }
+  if (tokenScope === 'installation' && (!hasApp || installationId)) {
+    throw new Error(
+      'Installation-scoped GitHub tokens require a GitHub App without a fixed installation ID',
     );
   }
   const configuredHostValue = nonEmpty(
@@ -211,16 +272,20 @@ function githubCredentials(): {
       host,
       mode: 'app',
       repositoryRouting: !installationId,
+      checkoutRouting: routing === 'checkout',
+      installationTokenScope: tokenScope === 'installation',
       policyIdentity: gitHubAuthenticationPolicyIdentity({
         mode: 'app',
         host,
         appId,
         installationId,
-      }),
+      }) + (routing === 'checkout' ? ':routing:checkout' : '') +
+        (tokenScope === 'installation' ? ':scope:installation' : ''),
       privateKeyPath,
       provider: new GitHubAppCredentialProvider({
         appId: appId!,
         installationId,
+        tokenScope,
         privateKeyPath: privateKeyPath!,
         host,
         apiUrl,
@@ -256,10 +321,18 @@ function defaultWorkspaceName(
 
 async function pair(args: string[]): Promise<void> {
   const codeApiUrl = required('instance URL', args[1]);
-  const code = required('one-time pairing code', args[2]);
+  assertPairingAddress(codeApiUrl, args.includes('--allow-http'));
   const workerId = required(
     '--worker-id or LIBRECHAT_CODE_WORKER_ID',
     option(args, '--worker-id') ?? process.env.LIBRECHAT_CODE_WORKER_ID,
+  );
+  // Without the code as an argument it is read from standard input, which
+  // keeps it out of the process list and the shell history.
+  const code = required(
+    'one-time pairing code',
+    args[2] !== undefined && !args[2].startsWith('--')
+      ? args[2]
+      : await readPairingCode(process.stdin, process.stderr),
   );
   const identityPath =
     option(args, '--identity') ??
@@ -317,6 +390,7 @@ async function relay(): Promise<void> {
 async function run(
   runtimeSessionId?: string,
   args: string[] = [],
+  savedProfile?: { path: string; config: WorkerProfile; status: WorkerStatusFile },
 ): Promise<void> {
     const projectArgs = projectRootArguments(args);
     if (
@@ -381,7 +455,7 @@ async function run(
     }
   const configuredWorkerId = process.env.LIBRECHAT_CODE_WORKER_ID?.trim();
   const configuredIdentityPath =
-    process.env.LIBRECHAT_CODE_IDENTITY_FILE?.trim();
+    savedProfile?.config.identityPath ?? process.env.LIBRECHAT_CODE_IDENTITY_FILE?.trim();
   const configuredToken = process.env.LIBRECHAT_CODE_WORKER_TOKEN?.trim();
   const identityPath =
     configuredIdentityPath ??
@@ -391,6 +465,7 @@ async function run(
   const pairedIdentity = identityPath
     ? await loadBridgeIdentity(identityPath)
     : undefined;
+  const setupProtectedPaths = browserSetupProtectedPaths(pairedIdentity?.setupAttemptPath);
   const workerId = required(
     'LIBRECHAT_CODE_WORKER_ID',
     configuredWorkerId ?? pairedIdentity?.workerId,
@@ -484,6 +559,11 @@ async function run(
     (args.includes('--allow-workspace-commands') ||
       process.env.LIBRECHAT_CODE_ALLOW_WORKSPACE_COMMANDS?.trim().toLowerCase() ===
         'true');
+  const linkedWorktreeLanes =
+    runtimeSessionId == null &&
+    (args.includes('--linked-worktree-lanes') ||
+      process.env.LIBRECHAT_CODE_LINKED_WORKTREE_LANES?.trim().toLowerCase() ===
+        'true');
   const commandSandboxMode =
     option(args, '--command-sandbox') ??
     process.env.LIBRECHAT_CODE_COMMAND_SANDBOX?.trim().toLowerCase() ??
@@ -528,11 +608,21 @@ async function run(
       'A permissive command policy preset requires native-srt workspace commands',
     );
   }
+  if (
+    commandPolicy.preset === 'restricted-local' &&
+    process.platform !== 'darwin'
+  ) {
+    process.stderr.write(
+      `librechat-code: ${commandPolicy.preset} adds nothing to restricted on this platform; its loopback and Unix socket grants apply on macOS only\n`,
+    );
+  }
   const github =
     runtimeSessionId == null
-      ? githubCredentials()
+      ? githubCredentials(args)
       : {
           host: 'github.com',
+          repositoryRouting: false,
+          checkoutRouting: false,
           policyIdentity: gitHubAuthenticationPolicyIdentity({
             host: 'github.com',
           }),
@@ -545,6 +635,16 @@ async function run(
   if (github.provider && commandSandboxMode !== 'native-srt') {
     throw new Error(
       'GitHub authentication currently requires the native-srt command sandbox',
+    );
+  }
+  if (github.checkoutRouting && commandPolicy.preset !== 'trusted-vm') {
+    throw new Error(
+      'Checkout GitHub repository routing requires the trusted-vm command policy',
+    );
+  }
+  if (github.installationTokenScope && commandPolicy.preset !== 'trusted-vm') {
+    throw new Error(
+      'Installation-scoped GitHub tokens require the trusted-vm command policy',
     );
   }
   const githubDomains = github.provider
@@ -586,6 +686,9 @@ async function run(
     } catch {
       throw new Error('Invalid workspace registration');
     }
+  }
+  if (savedProfile) {
+    await assertWorkerProfileIsolation(savedProfile.path, identityPath!, canonicalWorkerDirectory);
   }
   const mutationQuarantinePath =
         (allowWorkspaceWrites || allowWorkspaceCommands) &&
@@ -723,6 +826,21 @@ async function run(
         );
       }
     }
+  // The worker and its sandbox library start programs by name. Commands can
+  // write to the workspaces, so no PATH entry may lead into one.
+  if (process.platform !== 'win32') {
+    const programs = await workerPath(process.env.PATH ?? '', [
+      ...normalized,
+      ...(conversationWorktreeRoot ? [conversationWorktreeRoot] : []),
+    ]);
+    process.env.PATH = programs.path;
+    if (programs.omitted.length > 0) {
+      process.stderr.write(
+        `librechat-code: PATH entries that are relative or lead into a workspace are not used: ${programs.omitted.join(', ')}. ` +
+          'Commands reach tools there by their path, or by activating the environment inside the command.\n',
+      );
+    }
+  }
   if (
     workspaceLeaseSlots > 1 &&
     (!allowWorkspaceCommands || commandSandboxMode !== 'native-srt')
@@ -742,6 +860,31 @@ async function run(
     );
   }
   if (
+    linkedWorktreeLanes &&
+    (!allowWorkspaceCommands ||
+      commandSandboxMode !== 'native-srt' ||
+      workspaceLeaseSlots < 2)
+  ) {
+    throw new Error(
+      'Linked worktree lanes require native-srt commands and at least two workspace lease slots',
+    );
+  }
+  if (linkedWorktreeLanes && conversationWorktreeRoot) {
+    throw new Error(
+      'Linked worktree lanes cannot be combined with conversation worktrees',
+    );
+  }
+  if (linkedWorktreeLanes && process.platform === 'win32') {
+    throw new Error('Linked worktree Git guard requires a POSIX host');
+  }
+  const worktreeRetirement = worktreeRetirementSettings({
+    optOut: args.includes('--no-worktree-retirement'),
+    enabled: process.env.LIBRECHAT_CODE_WORKTREE_RETIREMENT,
+    idleDays:
+      option(args, '--worktree-idle-days') ??
+      process.env.LIBRECHAT_CODE_WORKTREE_IDLE_DAYS,
+  });
+  if (
     roots.length > 1 &&
     process.env.LIBRECHAT_CODE_WORKSPACE_QUARANTINE_FILE?.trim()
   ) {
@@ -759,10 +902,54 @@ async function run(
       }),
     ]),
   );
-  // Bind credentials to immutable, explicitly admitted roots. The repository
-  // remote is operator input at startup, never an authorization input that a
-  // sandboxed command may change for its next invocation.
-  const admittedGitHubRepositories = github.provider && github.repositoryRouting
+  const rootQuarantineStatePaths = [...rootQuarantinePaths.values()].flatMap((path) => [
+    path,
+    detachedWorkspaceMutationQuarantineDirectory(path),
+  ]);
+  for (const path of setupProtectedPaths) {
+    const namespace = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT') return undefined;
+      throw error;
+    });
+    if (!namespace) continue;
+    if (!namespace.isDirectory() || namespace.isSymbolicLink())
+      throw new Error('Setup journal namespace must be a private directory, not a symlink');
+    const sourceParents = await assertPrivateStorageAncestors(path);
+    await assertEnvironmentDefinitionsOutsideRoots([{
+      path, sourceParents, definition: { name: 'setup-state', root: path }, fingerprint: '',
+    }], roots);
+  }
+  const preparationDirectory = join(dirname(identityPath ?? defaultBridgeIdentityPath(workerId)), 'environment-preparation');
+  if (environments.some(environment => environment.definition.setup?.reuse)) {
+    const sourceParents = await prepareEnvironmentPreparationDirectory(preparationDirectory);
+    // Reuse the mount/ancestor isolation checks for this worker-owned state directory.
+    await assertEnvironmentDefinitionsOutsideRoots([{
+      path: preparationDirectory, sourceParents,
+      definition: { name: 'preparation-state', root: preparationDirectory }, fingerprint: '',
+    }], roots);
+  }
+  // Cache contents may be shared explicitly; their grants must never authorize source or control state.
+  const resourceRoots = environments.flatMap(environment => (environment.resources ?? []).map(resource => ({
+    path: resource.path, sourceParents: resource.controlPaths,
+    definition: { name: 'shared-resource', root: resource.path }, fingerprint: '',
+  })));
+  await assertEnvironmentResourceIsolation(environments.flatMap(environment => environment.resources ?? []), roots.map(root => root.root), [
+    identityPath, ...setupProtectedPaths, preparationDirectory, github.privateKeyPath,
+    ...environments.map(environment => environment.path), ...rootQuarantineStatePaths,
+  ].filter((path): path is string => path != null));
+  await assertEnvironmentDefinitionsOutsideRoots(resourceRoots, roots);
+  const snapshotStores = environments.flatMap(environment => environment.snapshotStore ? [environment.snapshotStore] : []);
+  await assertEnvironmentResourceIsolation(snapshotStores.map(store => ({ kind: 'npm-cache' as const, path: store.store, access: 'read-only' as const })), roots.map(root => root.root), [
+    identityPath, ...setupProtectedPaths, preparationDirectory, github.privateKeyPath, ...environments.map(environment => environment.path),
+    ...rootQuarantineStatePaths, ...environments.flatMap(environment => (environment.resources ?? []).map(resource => resource.path)),
+  ].filter((path): path is string => path != null));
+  await assertEnvironmentDefinitionsOutsideRoots(snapshotStores.map(store => ({ path: store.store, sourceParents: store.controlPaths,
+    definition: { name: 'dependency-store', root: store.store }, fingerprint: '' })), roots);
+  const preparationReceipt = (root: string) => join(preparationDirectory,
+    `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, root])).digest('hex')}.json`);
+  // Keep an admission boundary even when trusted-VM checkout routing uses a
+  // nested repository's remote for the current command.
+  const originRepositories = github.provider && github.repositoryRouting
     ? new Map(
         await Promise.all(
           roots.map(async root => [
@@ -772,6 +959,23 @@ async function run(
         ),
       )
     : undefined;
+  // A folder keeps the repository this worker first saw there. With checkout
+  // routing each command follows its own checkout, so nothing is remembered.
+  const repositoryState = join(
+    dirname(identityPath ?? defaultBridgeIdentityPath(workerId)),
+    'github-repositories',
+    `${createHash('sha256').update(JSON.stringify([codeApiUrl, workerId, github.host])).digest('hex')}.json`,
+  );
+  const remembered = originRepositories && !github.checkoutRouting
+    ? await bindRememberedRepositories({
+        path: repositoryState,
+        host: github.host,
+        current: originRepositories,
+        accepted: acceptedRepositoryValues(args, process.env),
+      })
+    : undefined;
+  for (const notice of remembered?.notices ?? []) process.stderr.write(`librechat-code: ${notice}\n`);
+  const admittedGitHubRepositories = remembered?.repositories ?? originRepositories;
   const repositoriesByWorkspace = admittedGitHubRepositories
     ? new Map(
         roots.map((root) => [
@@ -780,12 +984,36 @@ async function run(
         ]),
       )
     : undefined;
+  // A chat upload reaches the workspace only through the same relay upstream
+  // programmatic inputs use; without one the worker never advertises import_file.
+  const repositoryInstructions = repositoryInstructionsEnabled({
+    optOut: args.includes('--no-repository-instructions'),
+    enabled: process.env.LIBRECHAT_CODE_REPOSITORY_INSTRUCTIONS,
+  });
+  const workspaceImporter = createWorkspaceFileImporter({
+    optOut: args.includes('--no-workspace-imports'),
+    enabled: process.env.LIBRECHAT_CODE_ALLOW_WORKSPACE_IMPORTS,
+    writable: allowWorkspaceWrites,
+    upstreamUrl: fileRelayUpstream,
+    maxBytes: positiveInteger(
+      'LIBRECHAT_CODE_IMPORT_FILE_MAX_BYTES',
+      option(args, '--import-file-max-bytes') ??
+        process.env.LIBRECHAT_CODE_IMPORT_FILE_MAX_BYTES,
+      BRIDGE_WORKSPACE_IMPORT_FILE_DEFAULT_MAX_BYTES,
+    ),
+  });
   const localWorkspaceTools = workerDirectory
     ? await LocalWorkspaceTools.create({
         workspaces: roots,
-        repositoryInstructions: args.includes('--repository-instructions'),
+        repositoryInstructions,
+        importer: workspaceImporter,
       })
     : undefined;
+  if (localWorkspaceTools?.unheldWorkspaces.length) {
+    process.stderr.write(
+      `librechat-code: this host cannot hold ${localWorkspaceTools.unheldWorkspaces.join(', ')} by descriptor; file tools check its paths by name\n`,
+    );
+  }
   let workspaceTools: WorkspaceToolExecutor | undefined = localWorkspaceTools;
   if (allowWorkspaceCommands && !canonicalWorkerDirectory) {
     throw new Error('Workspace commands require a registered directory');
@@ -800,8 +1028,35 @@ async function run(
     );
   }
   const controller = new AbortController();
-  process.once('SIGINT', () => controller.abort());
-  process.once('SIGTERM', () => controller.abort());
+  const drain = new AbortController();
+  let serving = false;
+  let drainRemainingMs = (): number => 0;
+  // While serving, the first signal drains: no new leases, leased work runs and settles.
+  // A second signal, or the grace once every leased deadline has passed, aborts as before;
+  // a third gets the default action.
+  const stop = (): void => {
+    if (serving && !drain.signal.aborted) {
+      drain.abort();
+      process.stderr.write(
+        'librechat-code: draining leased work; signal again to stop now\n',
+      );
+      const expire = (): void => {
+        const remaining = drainRemainingMs();
+        if (remaining > 0) {
+          setTimeout(expire, remaining).unref();
+          return;
+        }
+        controller.abort();
+      };
+      setTimeout(expire, WORKER_DRAIN_GRACE_MS).unref();
+      return;
+    }
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+    controller.abort();
+  };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
   const incarnationId = randomBytes(18).toString('base64url');
   const runtimeImage =
     runtimeMode !== 'endpoint'
@@ -982,8 +1237,13 @@ async function run(
     commandPolicy,
     protectedPaths: [
       identityPath,
+      savedProfile?.path,
+      remembered?.directory,
+      ...setupProtectedPaths,
+      ...(environments.some(environment => environment.definition.setup?.reuse) ? [preparationDirectory] : []),
+      ...snapshotStores.map(store => store.store),
             ...environments.map(environment => environment.path),
-      ...rootQuarantinePaths.values(),
+      ...rootQuarantineStatePaths,
       github.privateKeyPath,
     ].filter((path): path is string => path != null),
     allowedDomains: commandAllowedDomains,
@@ -998,9 +1258,12 @@ async function run(
             ),
             async resolve(signal?: AbortSignal, cwd?: string) {
               const repository = cwd && admittedGitHubRepositories
-                ? gitHubRepositoryForAdmittedDirectory(
+                ? await gitHubRepositoryForCommand(
                     cwd,
                     admittedGitHubRepositories,
+                    github.checkoutRouting ? 'checkout' : 'admitted',
+                    github.host,
+                    signal,
                   )
                 : undefined;
               if (!repository && github.repositoryRouting) {
@@ -1027,20 +1290,41 @@ async function run(
         }
       : {}),
   };
+  const commandResources = commandResourcesEnabled({
+    optOut: args.includes('--no-command-resources'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_RESOURCES,
+  });
+  const nativeOptionsForWorkspace = (workspaceId: string): NativeProcessSandboxOptions => ({
+    ...nativeOptions,
+    commandResources,
+    resources: environments.find(environment => environment.definition.name === workspaceId)?.resources,
+  });
   const nativeCommandSandbox =
     allowWorkspaceCommands && commandSandboxMode === 'native-srt'
-      ? roots.length > 1 || workspaceLeaseSlots > 1 || conversationWorktreeRoot
+      ? roots.length > 1 || workspaceLeaseSlots > 1 || conversationWorktreeRoot || linkedWorktreeLanes
         ? new NativeWorkspaceCommandPool(
             new Map(
                           roots.map(root => [
                 root.id,
-                { ...nativeOptions, workspaceRoot: root.root, workspaceIdentity: root.identity },
+                { ...nativeOptionsForWorkspace(root.id), workspaceRoot: root.root, workspaceIdentity: root.identity },
               ]),
             ),
             workspaceLeaseSlots,
           )
-        : new NativeProcessWorkspaceCommandSandbox(nativeOptions)
+        : new NativeProcessWorkspaceCommandSandbox(nativeOptionsForWorkspace(roots[0].id))
       : undefined;
+  const detachedCommands = detachedCommandsEnabled({
+    optOut: args.includes('--no-detached-commands'),
+    enabled: process.env.LIBRECHAT_CODE_DETACHED_COMMANDS,
+    pooled: nativeCommandSandbox instanceof NativeWorkspaceCommandPool,
+    workspaceLeaseSlots,
+  });
+  const commandSecrets = commandSecretsEnabled({
+    optOut: args.includes('--no-command-secrets'),
+    enabled: process.env.LIBRECHAT_CODE_COMMAND_SECRETS,
+    native: nativeCommandSandbox != null,
+    platform: process.platform,
+  }) ? new CommandSecretsKey() : undefined;
   if (allowWorkspaceCommands && workspaceTools) {
     workspaceTools = new SandboxWorkspaceTools({
       workspaceTools,
@@ -1048,6 +1332,9 @@ async function run(
       ...(nativeProgrammaticEnabled
         ? { programmaticLanguages: ['bash'] }
         : {}),
+      ...(detachedCommands ? { commandFeatures: ['detached'] } : {}),
+      ...(commandSecrets ? { commandSecrets: { version: 1, publicKey: commandSecrets.publicKey } } : {}),
+      ...(commandResources && nativeCommandSandbox ? { commandResultFeatures: ['resources'] } : {}),
       commandSandbox:
         nativeCommandSandbox ??
         new RuntimeWorkspaceCommandSandbox({
@@ -1065,10 +1352,11 @@ async function run(
         ...(nativeCommandSandbox instanceof NativeWorkspaceCommandPool
           ? {
               prepareInstance: async (instance, signal) => {
-                const setup = environments.find(
+                const environment = environments.find(
                   (environment) =>
                     environment.definition.name === instance.sourceWorkspaceId,
-                )?.definition.setup;
+                );
+                const setup = environment?.definition.setup;
                 if (!setup) return;
                 if (admittedGitHubRepositories) {
                   admittedGitHubRepositories.set(
@@ -1078,26 +1366,28 @@ async function run(
                 }
                 const id = internalWorkspaceId(instance.sourceWorkspaceId, instance.id);
                 await nativeCommandSandbox.registerRoot(id, {
-                  ...nativeOptions,
+                  ...nativeOptionsForWorkspace(instance.sourceWorkspaceId),
                   workspaceIdentity: instance.identity,
                   workspaceRoot: instance.root,
                 });
-                const result = await nativeCommandSandbox.execute(
-                  {
+                await prepareCodeEnvironment({
+                  snapshotStore: environment!.snapshotStore,
+                  storage: environment!.definition.storage,
+                  snapshotScope: environment!.definition.repo ?? environment!.definition.name,
+                  root: instance.root, identity: instance.identity, setup,
+                  receiptPath: preparationReceipt(instance.root),
+                  context: JSON.stringify([serializeNativeSrtCommandPolicy(commandPolicy), commandAllowedDomains, github.policyIdentity,
+                    nativeOptionsForWorkspace(instance.sourceWorkspaceId).resources]),
+                  signal,
+                  execute: (command, timeoutMs) => nativeCommandSandbox.execute({
                     protocolVersion: 1,
                     operation: 'execute_command',
                     workspaceId: id,
-                    command: setup.command,
-                    timeoutMs: setup.timeoutMs,
+                    command,
+                    timeoutMs,
                     maxOutputBytes: 8192,
-                  },
-                  signal,
-                );
-                if (result.exitCode !== 0 || result.timedOut) {
-                  throw new Error(
-                    `Environment ${instance.sourceWorkspaceId} setup failed for its conversation worktree`,
-                  );
-                }
+                  }, signal),
+                });
               },
               discardInstance: async (instance) => {
                 await nativeCommandSandbox.unregisterRoot(
@@ -1144,18 +1434,125 @@ async function run(
           root.id,
           {
             command: {
-              ...nativeOptions,
+              ...nativeOptionsForWorkspace(root.id),
               workspaceIdentity: root.identity,
               workspaceRoot: root.root,
             },
-            repositoryInstructions: args.includes('--repository-instructions'),
+            repositoryInstructions,
             writable: root.writable ?? false,
+            importer: workspaceImporter,
           },
         ]),
       ),
     });
     workspaceTools = conversationWorkspaceTools;
   }
+  let linkedWorktreeTools: LinkedWorktreeWorkspaceTools | undefined;
+  if (linkedWorktreeLanes && workspaceTools) {
+    if (!(nativeCommandSandbox instanceof NativeWorkspaceCommandPool)) {
+      throw new Error('Linked worktree lanes require a native command pool');
+    }
+    const lifecycle = process.platform === 'linux' &&
+      process.env.LIBRECHAT_CODE_WORKTREE_LIFECYCLE === 'true'
+      ? new WorktreeLifecycle()
+      : undefined;
+    linkedWorktreeTools = new LinkedWorktreeWorkspaceTools({
+      commandPool: nativeCommandSandbox,
+      delegate: workspaceTools,
+      lifecycle,
+      programmaticDelegate: conversationWorkspaceTools ?? nativeCommandSandbox,
+      onResolve(workspaceId, root) {
+        if (admittedGitHubRepositories) {
+          admittedGitHubRepositories.set(
+            root,
+            repositoriesByWorkspace?.get(workspaceId),
+          );
+        }
+      },
+      onRelease(root) {
+        admittedGitHubRepositories?.delete(root);
+      },
+      sources: new Map(await Promise.all(roots.map(async (root) => {
+        const gitDirectory = lifecycle && root.writable
+          ? await lstat(join(root.root, '.git')).catch(() => undefined)
+          : undefined;
+        const lifecycleEligible = gitDirectory?.isDirectory() === true;
+        return [root.id, {
+          root: root.root,
+          identity: root.identity ?? (lifecycleEligible
+            ? await captureWorkspaceRootIdentity(root.root)
+            : undefined),
+          command: nativeOptionsForWorkspace(root.id),
+          repositoryInstructions,
+          writable: root.writable ?? false,
+          importer: workspaceImporter,
+          lifecycleEligible,
+        }] as const;
+      }))),
+    });
+    workspaceTools = linkedWorktreeTools;
+  }
+  // Probe Git only while the active registration advertises lane_git, which the worker decides.
+  let laneGitWorker: BridgeWorker | undefined;
+  if (workspaceTools?.capabilities.operations.includes('execute_command')) {
+    workspaceTools = new LaneGitWorkspaceTools({
+      delegate: workspaceTools,
+      isEnabled: () => laneGitWorker?.commandResultFeatureActive('lane_git') === true,
+      async resolveRoot(request, signal) {
+        const source = roots.find((root) => root.id === request.workspaceId);
+        if (!source) return undefined;
+        if (request.workspaceInstanceId != null) {
+          const root = await conversationWorktrees?.plannedRoot(request.workspaceId, request.workspaceInstanceId);
+          return root != null && (await ownsGitMetadata(root, signal)) ? root : undefined;
+        }
+        if (request.worktree != null) {
+          signal?.throwIfAborted();
+          const lane = await verifyLinkedWorktree(source.root, request.worktree, source.identity);
+          return (await ownsLinkedWorktreeMetadata(lane.commonGitDir, request.worktree, signal)) ? lane.root : undefined;
+        }
+        return (await ownsGitMetadata(source.root, signal)) ? source.root : undefined;
+      },
+    });
+  }
+  const retirementSources = roots.filter((root) => root.writable);
+  const debugLogs =
+    process.env.LIBRECHAT_CODE_LOG_LEVEL?.trim().toLowerCase() === 'debug';
+  const worktreeRetirementScheduler =
+    linkedWorktreeTools &&
+    worktreeRetirement.enabled &&
+    retirementSources.length > 0 &&
+    option(args, '--reset-workspace-quarantine') == null
+      ? new WorktreeRetirementScheduler({
+          activity: linkedWorktreeTools,
+          idleMs: worktreeRetirement.idleMs,
+          ...(process.platform === 'linux' && {
+            reclaimAtPercent: WORKTREE_BUILD_RECLAIM_PERCENT,
+            intervalMs: WORKTREE_BUILD_RECLAIM_INTERVAL_MS,
+          }),
+          sources: retirementSources.map((root) => ({
+            workspaceId: root.id,
+            root: root.root,
+            identity: root.identity,
+          })),
+          async isQuarantined(selectedWorkspaceId, worktree) {
+            const source = roots.find((root) => root.id === selectedWorkspaceId);
+            if (!source) return true;
+            const path =
+              worktree == null
+                ? rootQuarantinePaths.get(selectedWorkspaceId)!
+                : defaultWorkspaceQuarantinePath({
+                    codeApiUrl,
+                    workerId,
+                    workspaceRoot: join(source.root, LINKED_WORKTREE_DIRECTORY, worktree),
+                  });
+            return (await loadWorkspaceMutationQuarantines(path)).length > 0;
+          },
+          log(level, message) {
+            if (level === 'debug' && !debugLogs) return;
+            process.stdout.write(`librechat-code: ${message}\n`);
+          },
+        })
+      : undefined;
     if (workspaceTools && environments.length) {
         workspaceTools = new EnvironmentWorkspaceTools(
             workspaceTools,
@@ -1218,36 +1615,98 @@ async function run(
                 id,
                 incarnationId,
             );
+            // Never run setup over a half-applied change; the worker resumes the root, the next start sets up.
+            const interrupted = await guard.findInterrupted?.();
+            if (interrupted) {
+                process.stdout.write(`librechat-code: environment ${id} setup deferred after an interrupted ${interrupted.operation}\n`);
+                continue;
+            }
             await guard.assertAvailable();
-            await guard.arm('Environment setup did not settle', 'setup');
-            const result = await nativeCommandSandbox.execute(
-                {
+            let armed = false;
+            const preparation = await prepareCodeEnvironment({
+                snapshotStore: environment.snapshotStore,
+                storage: environment.definition.storage,
+                snapshotScope: environment.definition.repo ?? environment.definition.name,
+                beforeMutation: async () => {
+                  if (!armed) { await guard.arm('Dependency restoration did not settle', 'setup'); armed = true; }
+                },
+                root: environment.definition.root,
+                identity: roots.find(root => root.id === id)!.identity!,
+                setup, receiptPath: preparationReceipt(environment.definition.root),
+                reclaimSpace: worktreeRetirementScheduler
+                  ? () => worktreeRetirementScheduler.runNow()
+                  : undefined,
+                context: JSON.stringify([serializeNativeSrtCommandPolicy(commandPolicy), commandAllowedDomains, github.policyIdentity,
+                  nativeOptionsForWorkspace(id).resources]),
+                signal: controller.signal,
+                execute: async (command, timeoutMs) => {
+                  if (!armed) {
+                    await guard.arm('Environment preparation did not settle', 'setup');
+                    armed = true;
+                  }
+                  return nativeCommandSandbox.execute({
                     protocolVersion: 1,
                     operation: 'execute_command',
                     workspaceId: id,
-                    command: setup.command,
-                    timeoutMs: setup.timeoutMs,
+                    command,
+                    timeoutMs,
                     maxOutputBytes: 8192,
+                  }, controller.signal);
                 },
-                controller.signal,
-            );
-            if (result.exitCode !== 0 || result.timedOut) {
+            }).catch(error => {
                 throw new Error(
                     `Environment ${id} setup failed; inspect the workspace and use clear-workspace-quarantine with its root and workspace ID before restarting`,
+                    { cause: error },
                 );
-            }
+            });
             await guard.clear('setup');
             process.stdout.write(
-                `librechat-code: environment ${id} prepared\n`,
+                `librechat-code: environment ${id} ${preparation}\n`,
             );
         }
   } catch (error) {
+    await worktreeRetirementScheduler?.stop().catch(() => undefined);
     await nativeCommandSandbox?.close().catch(() => undefined);
     await fileRelaySupervisor?.stop().catch(() => undefined);
     throw error;
   }
+  worktreeRetirementScheduler?.start();
+  let readinessReported = false;
+  const statusFile = savedProfile?.status;
   try {
     const worker = new BridgeWorker({
+      onCommandFailure: event => {
+        process.stderr.write(commandFailureLogLine(event));
+      },
+      onQuarantine: ({ workspaceId, worktree, assignmentId, error }) => {
+        const cause = error.cause instanceof Error
+          ? `: ${error.cause instanceof BridgeProtocolError && error.cause.code ? `${error.cause.code} ` : ''}${error.cause.message}`
+          : '';
+        process.stderr.write(
+          `librechat-code: ${workspaceId ?? 'workspace'}${worktree ? `/${worktree}` : ''} quarantined (${assignmentId}): ${error.message}${cause}`.slice(0, 600) + '\n',
+        );
+      },
+      onLapse: ({ gapMs }) => {
+        process.stderr.write(`librechat-code: re-registered ${Math.round(gapMs / 1000)} s after the last registration; Code API may have expired it\n`);
+      },
+      onResume: ({ workspaceId, worktree, operation, ageMs, reset, live }) => {
+        const lane = `${workspaceId}${worktree ? `/${worktree}` : ''}`;
+        const age = `${Math.round(ageMs / 1000)} s old`;
+        if (reset) return void process.stdout.write(`librechat-code: resumed ${lane} after an interrupted ${operation} (${age})${live ? ' without a restart' : ''}\n`);
+        const root = roots.find((candidate) => candidate.id === workspaceId)?.root ?? '<root>';
+        const directory = worktree ? join(root, LINKED_WORKTREE_DIRECTORY, worktree) : root;
+        process.stderr.write(
+          `librechat-code: ${lane} stays quarantined after an interrupted ${operation} (${age}): Code API did not reset its fence. ` +
+            `Restart the worker to retry, or with it stopped run \`librechat-code clear-workspace-quarantine --worker-dir ${directory} --workspace-id ${workspaceId}\` ` +
+            `and start it once with \`--reset-workspace-quarantine ${workspaceId}${worktree ? ` --reset-workspace-worktree ${worktree}` : ''}\`\n`,
+        );
+      },
+      onReady: () => {
+        statusFile?.connected();
+        if (readinessReported) return;
+        readinessReported = true;
+        process.stdout.write('librechat-code: connected and ready\n');
+      },
       instructionDescriptors: () => localWorkspaceTools?.instructionDescriptors() ?? Promise.resolve(undefined),
       codeApiUrl,
       token: configuredToken,
@@ -1257,10 +1716,11 @@ async function run(
       runtimeSupervisor,
       capabilities,
       workspaceTools,
+      ...(commandSecrets && workspaceTools ? { commandSecrets } : {}),
       ...(nativeProgrammaticEnabled && nativeCommandSandbox
         ? {
             workspaceProgrammatic:
-              conversationWorkspaceTools ?? nativeCommandSandbox,
+              linkedWorktreeTools ?? conversationWorkspaceTools ?? nativeCommandSandbox,
           }
         : {}),
       ...(conversationWorktrees
@@ -1287,6 +1747,40 @@ async function run(
               ),
           }
         : {}),
+      ...(linkedWorktreeTools
+        ? {
+            linkedWorktreeQuarantineResolver: (
+              selectedWorkspaceId: string,
+              worktree: string,
+            ) => {
+              const source = roots.find((root) => root.id === selectedWorkspaceId);
+              if (!source) {
+                throw new BridgeProtocolError('Linked worktree source is not registered');
+              }
+              return workspaceMutationGuard(
+                defaultWorkspaceQuarantinePath({
+                  codeApiUrl,
+                  workerId,
+                  workspaceRoot: join(source.root, LINKED_WORKTREE_DIRECTORY, worktree),
+                }),
+                workerId,
+                workspaceIsolationKey(selectedWorkspaceId, undefined, worktree),
+                incarnationId,
+              );
+            },
+            linkedWorktreeNames: async (selectedWorkspaceId: string) => {
+              const source = roots.find((root) => root.id === selectedWorkspaceId);
+              if (!source) return [];
+              try {
+                const entries = await readdir(join(source.root, LINKED_WORKTREE_DIRECTORY));
+                return entries.filter(isValidLinkedWorktreeName);
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+                throw error;
+              }
+            },
+          }
+        : {}),
       ...(workspaceLeaseSlots > 1 || roots.length > 1
         ? {
             workspaceQuarantines: new Map(
@@ -1308,13 +1802,12 @@ async function run(
         roots.length === 1
           ? {
               async assertAvailable() {
-                              const record =
-                                  await loadWorkspaceMutationQuarantine(
+                const [record] = await loadWorkspaceMutationQuarantines(
                   mutationQuarantinePath,
                 );
                 if (record != null) {
                   throw new BridgeProtocolError(
-                    `Workspace mutations are quarantined since ${record.quarantinedAt}: ${record.reason}. Inspect or restore the workspace, then run librechat-code clear-workspace-quarantine`,
+                    `Workspace mutations are quarantined since ${record.quarantinedAt}: ${record.reason}. Inspect or restore the workspace, then run lc-code clear-workspace-quarantine`,
                     undefined,
                     'WORKER_QUARANTINED',
                   );
@@ -1381,11 +1874,13 @@ async function run(
                     error instanceof Error
                         ? error.message
                         : 'unknown bridge error';
+        statusFile?.problem(message);
                 process.stderr.write(
                     `librechat-code: reconnecting after ${message}\n`,
                 );
       },
     });
+    laneGitWorker = worker;
     if (runtimeSessionId !== undefined) {
       await worker.refreshCredential(controller.signal);
       await worker.register(controller.signal);
@@ -1401,21 +1896,32 @@ async function run(
         args,
         '--reset-workspace-instance',
       );
+      const resetWorkspaceWorktree = option(
+        args,
+        '--reset-workspace-worktree',
+      );
       await worker.refreshCredential(controller.signal);
       await worker.registerForMaintenance(controller.signal);
             await worker.resetNativeWorkspace(
                 resetNativeRoot,
                 controller.signal,
                 resetWorkspaceInstance,
+                resetWorkspaceWorktree,
             );
       process.stdout.write(
-        `librechat-code: reset acknowledged for native workspace ${resetNativeRoot}${resetWorkspaceInstance ? ` instance ${resetWorkspaceInstance}` : ''}\n`,
+        `librechat-code: reset acknowledged for native workspace ${resetNativeRoot}${resetWorkspaceInstance ? ` instance ${resetWorkspaceInstance}` : ''}${resetWorkspaceWorktree ? ` worktree ${resetWorkspaceWorktree}` : ''}\n`,
       );
       return;
     }
-    await worker.run(controller.signal);
+    serving = true;
+    drainRemainingMs = () => worker.drainRemainingMs();
+    await worker.run(controller.signal, drain.signal);
+    // A finished drain releases everything else bound to this run, as a stop does.
+    controller.abort();
   } finally {
+    await statusFile?.close();
     try {
+      await worktreeRetirementScheduler?.stop();
       await nativeCommandSandbox?.close();
     } finally {
       await fileRelaySupervisor?.stop();
@@ -1489,11 +1995,73 @@ async function clearMutationQuarantine(args: string[]): Promise<void> {
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.length === 1 && (args[0] === '--version' || args[0] === '-v')) {
+    const manifest: unknown = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+    if (typeof manifest !== 'object' || manifest === null || !('version' in manifest)) throw new Error('The version is missing from package.json');
+    process.stdout.write(`${String(manifest.version)}\n`);
+    return;
+  }
+  if (args.length === 1 && (args[0] === '--help' || args[0] === 'help')) {
+    process.stdout.write(`Usage: lc-code <command>
+
+  setup <LibreChat address>  Connect this computer
+  status                     Show whether it is connected
+  access                     Change what LibreChat may do here
+  uninstall                  Disconnect and remove the service and key
+
+  run [--profile <file>]  Start a saved profile or existing worker configuration
+  pair <url> <code> --worker-id <id>  Existing one-time pairing flow
+  projects --root <directory>       Inspect local Git projects
+  reset-workspace <id>              Existing runtime maintenance
+  clear-workspace-quarantine       Existing workspace maintenance
+
+Run lc-code setup --help for setup options, and lc-code --version for the version.
+librechat-code remains available as a compatibility alias.
+Legacy LIBRECHAT_CODE_* configuration takes precedence over the default profile.
+Saved profiles accept repository instruction settings. Mixing a profile with
+other legacy settings or run options is unsupported.
+`);
+    return;
+  }
+  if (args[0] === 'setup') {
+    await runSetupCommand(args.slice(1));
+    return;
+  }
+  if (isManageCommand(args[0])) {
+    await runManageCommand(args[0], args.slice(1));
+    return;
+  }
+  if (args[0] === 'prune-environment-storage') {
+    const paths: string[] = [];
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--apply') continue;
+      if (args[i] !== '--environment' || !args[i + 1] || args[i + 1].startsWith('--'))
+        throw new Error('Usage: lc-code prune-environment-storage --environment <file> [--environment <file> ...] [--apply]');
+      paths.push(args[++i]);
+    }
+    if (!paths.length || paths.length > 32) throw new Error('Supply between one and 32 environment definitions');
+    const loaded = await Promise.all(paths.map(loadCodeEnvironment));
+    const roots = loaded.map(environment => ({ id: environment.definition.name, root: environment.definition.root }));
+    const stores = loaded.flatMap(environment => environment.snapshotStore ? [environment.snapshotStore] : []);
+    if (!stores.length) throw new Error('No dependency snapshot stores configured');
+    await assertEnvironmentDefinitionsOutsideRoots(loaded, roots);
+    await assertEnvironmentDefinitionsOutsideRoots(stores.map(store => ({ path: store.store, sourceParents: store.controlPaths,
+      definition: { name: 'dependency-store', root: store.store }, fingerprint: '' })), roots);
+    await assertEnvironmentResourceIsolation(stores.map(store => ({ kind: 'npm-cache' as const, path: store.store, access: 'read-only' as const })),
+      roots.map(root => root.root), [...loaded.map(environment => environment.path),
+        ...loaded.flatMap(environment => (environment.resources ?? []).map(resource => resource.path))]);
+    for (const store of stores) process.stdout.write(`${JSON.stringify(await pruneDependencySnapshots(store, { dryRun: !args.includes('--apply') }))}\n`);
+    return;
+  }
   if (args[0] === 'projects') {
     const root = option(args, '--root');
     if (!root || args.slice(1).some((arg, index, rest) =>
         arg !== '--root' && rest[index - 1] !== '--root' && !arg.startsWith('--root='))) {
-      throw new Error('Usage: librechat-code projects --root <directory>');
+      throw new Error('Usage: lc-code projects --root <directory>');
+    }
+    // Git is found outside the folder it is asked about.
+    if (process.platform !== 'win32') {
+      process.env.PATH = (await workerPath(process.env.PATH ?? '', [root])).path;
     }
     const inventory = await discoverProjects({ root });
     process.stdout.write(`${JSON.stringify(inventory, null, 2)}\n`);
@@ -1511,7 +2079,7 @@ async function main(): Promise<void> {
     const runtimeSessionId = args[1]?.trim();
     if (!runtimeSessionId) {
       throw new Error(
-        'Usage: librechat-code reset-workspace <runtime-session-id>',
+        'Usage: lc-code reset-workspace <runtime-session-id>',
       );
     }
     await run(runtimeSessionId);
@@ -1524,7 +2092,15 @@ async function main(): Promise<void> {
   if (args[0] && args[0] !== 'run') {
     throw new Error(`Unknown command: ${args[0]}`);
   }
-  await run(undefined, args.slice(1));
+  const configuration = await profileRunConfiguration(args.slice(1));
+  if (!configuration.profile || !configuration.profilePath) return run(undefined, configuration.args);
+  await asOnlyWorker(configuration.profilePath, async () => {
+    // Read again: it may have changed while an earlier worker was stopping.
+    const current = await profileRunConfiguration(args.slice(1));
+    if (!current.profile || !current.profilePath) throw new Error('This computer is not set up any more; run lc-code setup');
+    const status = new WorkerStatusFile(current.profilePath, describeAccess(current.profile));
+    await run(undefined, current.args, { path: current.profilePath, config: current.profile, status });
+  });
 }
 main().catch((error: Error) => {
   process.stderr.write(`librechat-code: ${error.message}\n`);

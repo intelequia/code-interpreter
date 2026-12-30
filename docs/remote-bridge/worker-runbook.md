@@ -119,7 +119,7 @@ a separate machine.
 
 Install:
 
--   Node.js 20.11 or newer (Node.js 24 is supported);
+-   Node.js 22.21 or newer (Node.js 24 is supported), or Bun 1.5 or newer;
 -   Git;
 -   `bubblewrap`, `socat`, and `ripgrep` on Linux;
 -   Bash 5.2 or newer and `jq` when Bash Programmatic Tool Calling is enabled;
@@ -140,7 +140,7 @@ brew install bash gh git-lfs jq ripgrep
 ```
 
 Install Node.js through the host's managed package source or version manager.
-Bun is not required by `@librechat/code`.
+`lc-code` runs on Bun when no supported Node.js is on `PATH`. The source build below needs Node.js.
 
 Keep source, application state, environment definitions, and credentials in
 separate paths. For example:
@@ -190,6 +190,9 @@ have succeeded. Keeping releases in commit-named directories makes rollback a
 service-path change instead of a rebuild.
 
 ## 6. Pair the machine
+
+On a personal computer, `lc-code setup <LibreChat address>` pairs, saves the
+choices, and installs the service. The steps below are for a manual setup.
 
 Create a pairing in LibreChat's Code environments UI when available. The
 pairing must be bound to the intended deployment, tenant, user, role, or group.
@@ -255,7 +258,10 @@ Important semantics:
     existing ID such as `primary` to preserve agent/conversation bindings.
 -   `repo` and `ref` are labels. They do not clone, fetch, or check out anything.
 -   `root` must already exist. Relative roots resolve from the definition file.
--   Setup runs before registration on every worker start. It must be idempotent.
+-   Setup runs before registration on every worker start by default. It must be
+    idempotent. Optional `setup.reuse` declares fingerprint inputs and a sandboxed
+    readiness check to avoid reinstalling an unchanged, still-ready checkout. See
+    [preparation reuse](../../packages/code/README.md#reusing-a-prepared-checkout).
 -   A setup failure or timeout prevents registration and leaves a durable
     quarantine marker for operator inspection.
 -   Actions are fixed operator commands. The model selects only the action name
@@ -282,8 +288,19 @@ Do not combine `--environment` with `--worker-dir`, `--default-workspace`,
 
 ## 8. Choose a command policy
 
+`lc-code setup` and `lc-code access` choose this for a personal computer: their
+`run` level is `restricted`, and `full` is the `full` policy below. The rest of
+this section is for workers configured with flags.
+
 For a personal machine, use the default `restricted` policy and explicitly
 allow only required network destinations.
+
+On a personal Mac where commands must run a preview server or a headless browser,
+use `--command-policy-preset restricted-local`. Outbound traffic stays on the
+allowlist, but commands can reach every loopback service on the machine and other
+machines may reach their servers. Read
+[what it exposes](../SECURITY-MAINTENANCE.md#byom-worker-command-policies) first.
+On Linux it adds nothing to `restricted`.
 
 For a separately secured VM whose outer boundary is managed by the operator,
 the worker may use:
@@ -293,6 +310,30 @@ the worker may use:
 --allow-workspace-commands
 --command-policy-preset trusted-vm
 ```
+
+For a personal computer whose owner wants commands to work as they do in a
+terminal, use `--command-policy-preset full`:
+
+-   Commands read the whole disk except the credential locations listed in
+    `packages/code/src/host-access.ts`: SSH and GPG keys, cloud, registry and Git
+    sign-ins, browser and messaging profiles, keychains, shell histories, other
+    coding agents' state, and the worker's own key and settings. A secret kept
+    anywhere else, such as a `.env` file in another project, is readable.
+-   Commands write only to the workspace and a private temporary directory.
+    Package managers get caches there, because the owner's real caches are used
+    outside the sandbox. They are deleted when the worker stops.
+-   Outbound network is open, except cloud metadata addresses and services on the
+    host's own loopback asked for through the proxy. On macOS commands reach
+    loopback directly.
+    Names are checked before the proxy resolves them again, so a DNS server that
+    changes its answer in between can still reach those addresses. On a cloud VM,
+    also limit the metadata service itself.
+-   Unix sockets stay blocked, except the workspace's own on macOS, so the Docker
+    socket and SSH agent are out of reach.
+-   A workspace that overlaps a credential location is refused.
+
+Under WSL, every policy except `trusted-vm` also hides the Windows home
+directories (`/mnt/<drive>/Users`). A workspace inside one keeps working.
 
 `trusted-vm` is a policy preset, not an unsandboxed execution mode. SRT still
 protects the bridge identity, GitHub credentials, worker configuration, and
@@ -327,12 +368,28 @@ Environment=LIBRECHAT_CODE_GITHUB_PRIVATE_KEY_FILE=/home/librechat-code/.config/
 ```
 
 Install the same App separately on every personal account or organization the
-worker is allowed to use. The trusted worker resolves the correct installation
-from the repository containing each command's working directory, then mints and
-caches a repository-scoped token. Cross-repository work therefore does not
-require changing an installation ID or restarting the worker. Set
-`LIBRECHAT_CODE_GITHUB_INSTALLATION_ID` only as a legacy fixed-installation
-fallback.
+worker is allowed to use. By default, the worker binds each admitted workspace
+root to its repository at startup, then mints and caches repository-scoped
+tokens. Different admitted roots can use different installations without
+restarting the worker. For a trusted VM with multiple checkouts under one root,
+set `LIBRECHAT_CODE_GITHUB_REPOSITORY_ROUTING=checkout` and use the `trusted-vm`
+command policy. This opt-in resolves the local `origin` URL of each command's
+current checkout, including linked worktrees. It remains inside the admitted
+filesystem root, but anyone able to alter a checkout's remote can select any
+repository where the App is installed; keep the App's installation scope narrow.
+Pass the checkout as the command working directory; changing directories only
+inside the shell cannot change the token chosen before command launch.
+For a trusted VM that needs to switch among repositories in the same installed
+account or organization inside one command, set
+`LIBRECHAT_CODE_GITHUB_TOKEN_SCOPE=installation`. The resolved installation
+token covers only repositories and permissions GitHub granted to that App
+installation. It refreshes after two minutes so newly approved permissions
+become available without a worker restart. The default is `repository`.
+Commands spanning different accounts or organizations must start in a checkout
+from the target account or organization; a shell `cd` cannot switch the
+installation chosen at command launch.
+Set `LIBRECHAT_CODE_GITHUB_INSTALLATION_ID` only as a legacy
+fixed-installation fallback; it cannot be combined with checkout routing.
 
 Sandboxed commands receive masked Git/`gh` credentials only for the configured
 GitHub hosts; the token is not written to the repository, remote URL, or Git
@@ -340,6 +397,10 @@ configuration. Git commits receive the App bot's canonical no-reply identity so
 GitHub renders the bot profile and avatar.
 
 ## 10. Run under systemd
+
+`lc-code setup` installs a user service on Linux and a launch agent on macOS with
+the settings below, so a personal computer needs neither this section nor the
+next. Use them for a dedicated service account or a flag-based configuration.
 
 Use a dedicated service account in a multi-user deployment. This example keeps
 the paired identity in its default location:
@@ -365,8 +426,13 @@ ExecStart=/usr/local/bin/librechat-code run \
   --allow-workspace-commands
 Restart=always
 RestartSec=5s
-TimeoutStopSec=35s
-KillMode=control-group
+# Only the worker receives SIGTERM, so it can drain; anything left gets SIGKILL at the timeout.
+KillMode=mixed
+# Must exceed the drain: at least 335 s (workspace tools), longer for a runtime or
+# programmatic job, which runs to JOB_TIMEOUT + 30 s. Use JOB_TIMEOUT + 60 s if served.
+TimeoutStopSec=360s
+# A command the kernel kills for memory fails on its own instead of stopping the worker.
+OOMPolicy=continue
 UMask=0077
 LimitNOFILE=65536
 
@@ -384,6 +450,54 @@ sudo systemctl enable --now librechat-code.service
 ```
 
 `systemctl restart` alone does not load a changed unit definition.
+
+#### Stopping without quarantine
+
+The first SIGTERM or SIGINT drains the worker: it stops leasing, lets leased
+work finish and settle, and exits. An idle worker exits at once. A second signal,
+or the end of the drain without the work settling, aborts the rest as before,
+which quarantines any workspace mutation still running. The drain waits at least
+335 s, and longer while a leased assignment's own deadline is later: a workspace
+tool reaches at most 335 s, and a runtime or programmatic job reaches Code
+API's `JOB_TIMEOUT` plus 30 s. `TimeoutStopSec` must exceed the longest of these:
+`360s` covers workspace-tool workers, and a worker that serves runtime jobs needs
+`JOB_TIMEOUT` + 60 s. To stop at once during a drain, send the second signal to
+the worker alone:
+
+```bash
+sudo systemctl kill --kill-whom=main --signal=SIGTERM librechat-code.service
+```
+
+The worker also raises the OOM scores of its native executor (250) and of the
+commands that executor spawns (500), so the kernel kills a runaway command
+first, then the executor, and the worker last. With `OOMPolicy=continue` that
+command fails as an ordinary result, and its workspace stays usable. A host that
+stalls past the 60 s registration while it reclaims memory no longer quarantines
+the lanes that were running: the worker registers again and re-sends the
+results Code API refused because the registration had expired.
+
+A native executor that stops answering at its command deadline no longer
+quarantines its lane by itself on Linux. The executor is a child subreaper, so
+every process its commands start stays beneath it, even after `setsid` or a
+double fork. The worker stops the executor, kills every live process beneath
+it, and settles the command as an ordinary failure once all of them have exited.
+When it cannot confirm that within 5 s, for example because a process is stuck
+in uninterruptible I/O, and on macOS, the lane is quarantined as before.
+
+An existing unit keeps `TimeoutStopSec=35s`, `KillMode=control-group` and the
+default `OOMPolicy=stop` until it is changed. Install
+[`librechat-code-drain.conf`](librechat-code-drain.conf) as a drop-in; it takes
+effect after a reload, without a restart:
+
+```bash
+sudo install -D -m 0644 librechat-code-drain.conf \
+  /etc/systemd/system/librechat-code.service.d/drain.conf
+sudo systemctl daemon-reload
+systemctl show librechat-code.service -p KillMode -p TimeoutStopUSec -p OOMPolicy
+```
+
+A container runtime needs the same budget: set the stop grace period, such as
+Compose `stop_grace_period: 6m`, above the same drain budget.
 
 ## 11. Run under launchd on macOS
 
@@ -472,11 +586,17 @@ it still advertises named environments.
 
 ### Expired bridge credential
 
-A running worker refreshes its short-lived credential automatically. If a
-machine is offline long enough that refresh can no longer authenticate, issue
-a fresh one-time pairing for the same worker ID and redeem it with a newly
-generated keypair. Reusing the worker ID preserves the LibreChat environment
-record and its agent assignments; creating a new ID creates a new environment.
+A running worker refreshes its short-lived credential automatically. With
+Code API durable enrollment enabled, a worker that still has its enrolled
+private key can request a short-lived challenge and recover a new access
+credential without manual re-pairing. The CLI does this when it starts, so a
+worker that was offline past its credential's lifetime recovers once its service
+restarts it. Durable enrollment needs Code API's public HTTPS origin in
+`CODEAPI_BRIDGE_RECOVERY_SERVER_ID`. Without it, or if enrollment is missing or
+revoked, use the one-time operator pairing fallback. A new pairing replaces the Code API worker identity and may
+require LibreChat environment reauthorization; reusing a worker ID alone does
+not guarantee preservation of its LibreChat environment or agent assignments.
+Never clear quarantine or workspace fences as part of credential recovery.
 
 ### Failed environment setup or uncertain mutation
 
@@ -497,6 +617,53 @@ replace the local clear command.
 Never clear quarantine merely to make the worker start. It represents a setup,
 command, cancellation, or settlement whose effects may be incomplete.
 
+The worker resumes a root or linked-worktree lane by itself in two cases. After
+a restart, it resumes a lane whose only markers are mutations an earlier
+incarnation left pending. While running, it resumes a lane once no assignment
+runs, when every marker belongs to an assignment whose process provably exited
+and whose quarantine receipt Code API accepted. In both cases the lane's next
+call is answered once with `WORKSPACE_INTERRUPTED` (the change may be partly
+applied) and the call after it runs normally. Worktree creation or removal,
+environment setup, programmatic execution, and a command whose executor was lost
+still need the procedure above. The log names each quarantine and its cause
+(`<lane> quarantined (<assignment>): …`) and each live resume (`resumed <lane>
+after an interrupted <operation> (…) without a restart`).
+
+### Disk filled by task worktrees
+
+Agents that create one linked worktree per task under `<checkout>/.worktrees/`
+leave each one behind with its own dependencies and build output. A worker with
+`--linked-worktree-lanes` retires stale ones automatically: two minutes after
+startup, hourly on Linux (every six hours elsewhere), and before managed setup would be deferred for low
+space. Only verified linked worktrees in writable roots that are idle for seven
+days, clean, unlocked, outside any merge or rebase, unquarantined, and whose
+`HEAD` is on a remote-tracking ref or already in the default branch by content
+(a squash- or rebase-merged branch whose remote branch was deleted) are
+removed, with `git worktree remove` without `--force`. Merged content is judged
+against the checkout's last fetch of the default branch; the worker never
+fetches. Branches are kept; restore one with
+`git worktree add .worktrees/<name> <branch>`. The
+[worker package guide](../../packages/code/README.md#retiring-stale-linked-worktrees)
+lists every condition.
+
+At 85% filesystem usage on Linux, the worker can also reclaim ignored
+dependencies and build output from verified, clean, published worktrees idle
+for at least 24 hours. It reserves the lane during cleanup and keeps its
+checkout and Git history. This can free space before a worktree reaches the
+full retirement age.
+
+Each pass logs `worktree retirement: retired N, kept M (reason counts)`. To see
+why a particular worktree is kept, restart once with
+`LIBRECHAT_CODE_LOG_LEVEL=debug`. Worktrees kept as `dirty` or `unpushed` hold
+work nobody has published; push or discard it from the checkout before removing
+them by hand, never with `rm -rf`. If the disk is already full and setup keeps
+failing, free space by hand first: retirement runs only after the worker starts,
+or during setup that has a `storage` floor configured.
+
+To keep every worktree, add `--no-worktree-retirement` (or
+`LIBRECHAT_CODE_WORKTREE_RETIREMENT=false`). To keep them longer, set
+`--worktree-idle-days <n>` (or `LIBRECHAT_CODE_WORKTREE_IDLE_DAYS`).
+
 ## 15. Common failures
 
 -   **`--environment cannot be combined...`:** remove old workspace flags and
@@ -508,8 +675,55 @@ command, cancellation, or settlement whose effects may be incomplete.
     plist.
 -   **Worker online but not ready:** check native sandbox preparation, definition
     validation, setup, quarantine, and readiness logs.
+-   **Files work but commands return `503 COMMAND_UNAVAILABLE`:** inspect the
+    worker's stderr/service journal for `workspace_command_unavailable`, and
+    correlate its `assignmentId` with the bridge request. Updated workers emit
+    one JSON record for a rejected command or programmatic assignment, with
+    `stage`, `reason`, workspace/worker/incarnation IDs, mutation uncertainty,
+    quarantine requirement, and, when available, an allowlisted errno
+    `osCode`, a known Node.js `nodeCode` and a built-in `errorName`.
+    Stages distinguish allocation, sandbox startup, programmatic
+    prerequisites, credential resolution, command wrapping, dispatch, executor
+    transport, and cleanup. For example, `sandbox_startup` with
+    `osCode: ENOSPC` points to storage; `credential_resolution` identifies
+    credential setup rather than command execution. Missing errno does not rule
+    out either cause. Commands, arguments, paths, credentials, output, and
+    free-form exception messages are excluded from these records.
+    Updated workers also settle the same `stage`, `reason`, `osCode`,
+    `nodeCode` and `errorName` as `commandFailure` on the rejected settlement,
+    so the cause is visible without the worker journal: an updated Code API
+    returns it as `commandFailure` beside `code` in the workspace tool error
+    (`error.commandFailure` for durable requests) and logs it as
+    `codeapi.command_failure.*` on the failed `Durable workspace admission
+    transition`. Older workers omit it, older Code API replicas ignore it, and
+    an invalid value is dropped rather than refused. Quarantine and retry
+    behavior are unchanged. These records cover assignment failures, not
+    failures before worker startup.
+-   **Every `import_file` returns `403 IMPORT_SOURCE_UNAUTHORIZED`, or uploads
+    fail with `UPLOAD_SESSION_UNKNOWN`:** Code API and its file server are on
+    different Redis instances. See
+    [File server and Redis pairing](./README.md#file-server-and-redis-pairing).
 -   **Setup repeats on restart:** setup is intentionally per-start; make it
-    idempotent or remove it.
+    idempotent, remove it, or opt in to the bounded `setup.reuse` readiness
+    contract in the [worker package guide](../../packages/code/README.md#reusing-a-prepared-checkout).
+-   **Dependency copies fill the disk:** declare shared npm/uv/browser resources
+    instead of per-worktree downloads. On a verified clone-capable filesystem,
+    configure private copy-on-write snapshots and their lifecycle budget. Do not
+    symlink another branch's mutable `node_modules` or hardlink writable installs.
+-   **Managed preparation deferred for low space:** `storage.minFreeBytes` plus
+    `setupReserveBytes` is a soft pre-setup floor, not a hard quota. A worker
+    with linked worktree lanes first retires stale task worktrees and measures
+    again. If space is still short, expand the volume or clean reproducible
+    artifacts; do not clear quarantine as a disk fix.
+-   **Many `.worktrees/*` directories remain:** see
+    [Disk filled by task worktrees](#disk-filled-by-task-worktrees). Count the
+    kept reasons in the retirement summary before removing anything by hand.
+-   **Snapshot maintenance:** preview with `prune-environment-storage
+    --environment <file>` and use `--apply` only after reviewing its JSON. Active,
+    unknown and unmarked data stays intact. Include all environment definitions
+    for root-isolation checks. This does not archive source worktrees or prune
+    mutable tool caches. Keep control state on separate storage when hard
+    protection from arbitrary build writes is required.
 -   **Git works on the host but not in tools:** verify the App installation,
     permissions, private-key mode/owner, and allowed GitHub domains.
 -   **Repository label is present but files are absent:** `repo`/`ref` are

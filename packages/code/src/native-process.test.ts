@@ -6,10 +6,12 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ChildProcess, ForkOptions } from 'node:child_process';
 import {
+  NativeExecutorStoppedError,
   NativeProcessWorkspaceCommandSandbox,
   nativeExecutorEnvironment,
   trustedProgrammaticExecutable,
 } from './native-process.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import { WorkspaceToolError } from './workspace.js';
 import { BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS } from './protocol.js';
 
@@ -77,6 +79,10 @@ function fixture(
       });
       return true;
     },
+    disconnect() {
+      Object.assign(child, { connected: false });
+      process.nextTick(() => child.emit('disconnect'));
+    },
     kill() {
       killCalls += 1;
       child.emit('exit', 1);
@@ -143,10 +149,26 @@ test('executor bootstrap excludes bridge credentials and Node injection variable
     fake.fork,
   );
   await sandbox.prepare();
-  assert.deepEqual(fake.options?.execArgv, []);
+  assert.deepEqual(fake.options?.execArgv, RUNTIME_ARGS);
   assert.deepEqual(fake.options?.env, { PATH: '/bin' });
   assert.equal(JSON.stringify(fake.messages).includes('secret'), false);
   assert.equal('gitSharedObjectDirectory' in fake.messages[0].options, false);
+  await sandbox.close();
+});
+
+test('executor forwards the linked worktree policy to the sandbox process', async () => {
+  const fake = fixture();
+  const linkedWorktree = {
+    checkoutRoot: '/checkout',
+    commonGitDir: '/checkout/.git',
+    writableGitPaths: ['/checkout/.git/objects', '/checkout/.git/refs'],
+  };
+  const sandbox = new NativeProcessWorkspaceCommandSandbox(
+    { workspaceRoot: '/checkout/.worktrees/task-a', linkedWorktree },
+    fake.fork,
+  );
+  await sandbox.prepare();
+  assert.deepEqual(fake.messages[0].options.linkedWorktree, linkedWorktree);
   await sandbox.close();
 });
 
@@ -468,6 +490,7 @@ test('programmatic staging watchdog expires without claiming a workspace mutatio
     execution,
     (error: unknown) =>
       error instanceof WorkspaceToolError &&
+      error.commandDiagnostic?.reason === 'rpc_timeout' &&
       !error.mutationMayHaveCommitted &&
       !error.requiresQuarantine,
   );
@@ -860,3 +883,152 @@ test('executor classifies every pre-dispatch setup failure as mutation-atomic', 
     await sandbox.close();
   }
 });
+
+test('executor diagnoses setup stages without dispatching or retaining private exception values', async () => {
+  for (const failure of ['fork', 'credential', 'wrapper'] as const) {
+    const fake = fixture();
+    const privateError = Object.assign(new Error('secret /private/path command'), { code: 'ENOSPC' });
+    const sandbox = new NativeProcessWorkspaceCommandSandbox({
+      workspaceRoot: '/workspace',
+      maskedEnvironment: {
+        variables: [],
+        async resolve() {
+          if (failure === 'credential') throw privateError;
+          return {};
+        },
+        wrapCommand(command) {
+          if (failure === 'wrapper') throw privateError;
+          return command;
+        },
+      },
+    }, failure === 'fork' ? () => { throw privateError; } : fake.fork);
+    await assert.rejects(sandbox.execute(request), error => {
+      assert.ok(error instanceof WorkspaceToolError);
+      assert.equal(error.code, 'COMMAND_UNAVAILABLE');
+      assert.equal(error.mutationMayHaveCommitted, false);
+      assert.equal(error.requiresQuarantine, false);
+      assert.deepEqual(error.commandDiagnostic, {
+        stage: failure === 'fork' ? 'sandbox_startup' : failure === 'credential' ? 'credential_resolution' : 'command_wrapping',
+        reason: failure === 'fork' ? 'startup_failed' : failure === 'credential' ? 'credential_failed' : 'wrapping_failed',
+        osCode: 'ENOSPC',
+        errorName: 'Error',
+      });
+      assert.equal(JSON.stringify(error.commandDiagnostic).includes('secret'), false);
+      return true;
+    });
+    assert.equal(fake.messages.some(m => m.type === 'execute'), false);
+    await sandbox.close();
+  }
+});
+
+test('executor preserves sanitized child diagnostics and mutation uncertainty', async () => {
+  const fake = fixture((child, message) => child.emit('message', {
+    id: message.id, ok: false, mutation: true,
+    diagnostic: {
+      stage: 'dispatch', reason: 'executor_rejected', osCode: 'EIO', nodeCode: 'ERR_IPC_CHANNEL_CLOSED',
+      errorName: 'TypeError', secret: 'token', message: '/private/path',
+    },
+  }));
+  const sandbox = new NativeProcessWorkspaceCommandSandbox({ workspaceRoot: '/workspace' }, fake.fork);
+  await assert.rejects(sandbox.execute(request), error => {
+    assert.ok(error instanceof WorkspaceToolError);
+    assert.equal(error.message, 'Native executor request failed');
+    assert.deepEqual(error.commandDiagnostic, {
+      stage: 'dispatch', reason: 'executor_rejected', osCode: 'EIO', nodeCode: 'ERR_IPC_CHANNEL_CLOSED', errorName: 'TypeError',
+    });
+    assert.equal(error.mutationMayHaveCommitted, true);
+    assert.equal(error.requiresQuarantine, true);
+    return true;
+  });
+  await sandbox.close();
+});
+
+test('programmatic startup diagnoses child preparation failures before mutation', async () => {
+  const fake = fixture(undefined, (child, message) => child.emit('message', {
+    id: message.id, ok: false,
+    diagnostic: { stage: 'sandbox_startup', reason: 'startup_failed', osCode: 'ENOSPC' },
+  }));
+  const sandbox = new NativeProcessWorkspaceCommandSandbox({
+    workspaceRoot: '/workspace', programmaticFileUpstream: 'http://127.0.0.1:3190',
+  }, fake.fork);
+  await assert.rejects(sandbox.executeProgrammatic('primary', {
+    body: { language: 'bash', version: '5.2', session_id: 'session-1', files: [{ name: 'main.sh', content: 'echo ok' }] }, headers: {},
+  }), error => {
+    assert.ok(error instanceof WorkspaceToolError);
+    assert.deepEqual(error.commandDiagnostic, { stage: 'sandbox_startup', reason: 'startup_failed', osCode: 'ENOSPC' });
+    assert.equal(error.mutationMayHaveCommitted, false);
+    return true;
+  });
+  assert.equal(fake.messages.some(m => m.type === 'programmatic'), false);
+  await sandbox.close();
+});
+
+test('real executor IPC carries a startup errno without including the workspace path in diagnostics', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'command-diagnostic-'));
+  const sandbox = new NativeProcessWorkspaceCommandSandbox({ workspaceRoot: join(directory, 'missing-private-root') });
+  t.after(async () => {
+    await sandbox.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+  await assert.rejects(sandbox.execute(request), error => {
+    assert.ok(error instanceof WorkspaceToolError);
+    assert.equal(error.code, 'COMMAND_UNAVAILABLE');
+    assert.equal(error.mutationMayHaveCommitted, false);
+    assert.deepEqual(error.commandDiagnostic, {
+      stage: 'sandbox_startup', reason: 'startup_failed', osCode: 'ENOENT', errorName: 'Error',
+    });
+    assert.equal(JSON.stringify(error.commandDiagnostic).includes(directory), false);
+    return true;
+  });
+});
+
+/** A silent executor whose tree proof the test decides; real processes are in process-tree.test.ts. */
+class SilentProofSandbox extends ObservedWatchdogSandbox {
+  proofs = 0;
+  constructor(
+    fork: ConstructorParameters<typeof NativeProcessWorkspaceCommandSandbox>[1],
+    private readonly proof: () => Promise<boolean>,
+  ) {
+    super({ workspaceRoot: '/workspace' }, fork);
+  }
+
+  protected override async stopCommandTree(): Promise<boolean> {
+    this.proofs += 1;
+    return await this.proof();
+  }
+}
+
+for (const contained of [true, false]) {
+  for (const proven of contained ? [true, false] : [false]) {
+    test(`a silent executor ${!contained ? 'without a contained command tree' : proven ? 'whose tree is proven stopped' : 'whose tree cannot be proven stopped'} ${proven ? 'settles as an ordinary failure' : 'keeps the quarantine'}`, async () => {
+      let dispatched!: () => void;
+      const dispatch = new Promise<void>(resolve => {
+        dispatched = resolve;
+      });
+      const fake = fixture(
+        () => dispatched(),
+        (child, message) => child.emit('message', { id: message.id, ok: true, ...(contained ? { result: { commandTreeContained: true } } : {}) }),
+      );
+      const sandbox = new SilentProofSandbox(fake.fork, async () => {
+        // A reply that arrives while the tree is being stopped no longer decides the outcome.
+        const command = fake.messages.find(message => message.type === 'execute')!;
+        fake.child.emit('message', { id: command.id, ok: true, result });
+        return proven;
+      });
+      const execution = sandbox.execute(request);
+      await dispatch;
+      sandbox.fireLatestWatchdog();
+      await assert.rejects(execution, (error: unknown) =>
+        error instanceof WorkspaceToolError &&
+        error.code === 'COMMAND_UNAVAILABLE' &&
+        error.commandDiagnostic?.reason === 'rpc_timeout' &&
+        error.mutationMayHaveCommitted &&
+        error.requiresQuarantine === !proven &&
+        (error instanceof NativeExecutorStoppedError) === proven);
+      assert.equal(sandbox.proofs, contained ? 1 : 0);
+      assert.equal(fake.killCalls, 1);
+      await assert.rejects(sandbox.execute(request), /unavailable/);
+      await sandbox.close();
+    });
+  }
+}

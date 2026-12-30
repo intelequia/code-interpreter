@@ -1,6 +1,9 @@
-import express, { json, Router } from 'express';
-import { startServer, gracefulShutdown } from './lifecycle';
+import express, { Router } from 'express';
+import { startServer, gracefulShutdown, checkFileServerStoreMismatch } from './lifecycle';
+import { createHealthHandler } from './health';
 import { apiKeyAuth } from './middleware/auth';
+import { userFromBody } from './auth/provider';
+import { signedInBody } from './middleware/body';
 import { requestErrorLogger, requestNotFoundLogger } from './middleware/request-error-logger';
 import { executionProfileMiddleware } from './middleware/execution-profile';
 import serviceRouter from './service/router';
@@ -23,20 +26,15 @@ app.use(hostedAppPreviewGateway);
 
 const v1 = Router();
 
-app.use(json({ limit: env.HTTP_JSON_LIMIT })); // Large scripts/tool definitions are configurable.
-
-app.get('/v1/health', async (_, res) => {
-  try {
-    await connection.ping();
-    res.sendStatus(200);
-  } catch (error) {
-    logger.error('Health check failed:', error);
-    res.sendStatus(503);
-  }
-});
+app.get('/v1/health', createHealthHandler({
+  ping: () => connection.ping(),
+  fileServerStoreMismatch: checkFileServerStoreMismatch,
+  onPingError: error => logger.error('Health check failed:', error),
+}));
 
 v1.use('/bridge', bridgeRouter);
-v1.use(apiKeyAuth);
+// Large scripts and tool definitions: the limit is configurable.
+v1.use(signedInBody(apiKeyAuth, env.HTTP_JSON_LIMIT, !env.LOCAL_MODE && userFromBody()));
 
 v1.use(workspaceToolsRouter);
 v1.use('/hosted-apps', hostedAppRouter);

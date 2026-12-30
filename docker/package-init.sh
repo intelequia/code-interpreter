@@ -20,11 +20,40 @@ PYTHON_ALIAS="python${PYTHON_SITE_VERSION}"
 # below — that's inherent to installing unpinned packages, not specific to uv.
 PYTHON_PACKAGE_INSTALLER="${PYTHON_PACKAGE_INSTALLER:-uv}"
 UV_VERSION="${UV_VERSION:-0.11.26}"
-NODE_VERSION="${NODE_VERSION:-24.15.0}"
-BUN_VERSION="${BUN_VERSION:-1.3.14}"
+NODE_VERSION="${NODE_VERSION:-24.22.1}"
+BUN_VERSION="${BUN_VERSION:-1.4.4}"
 BASH_PACKAGE_VERSION="${BASH_PACKAGE_VERSION:-5.2.0}"
 INSTALL_FAILED=false
 JS_PACKAGE_MANIFEST="${JS_PACKAGE_MANIFEST:-${SCRIPT_DIR}/javascript-packages.txt}"
+RUNTIME_CHECKSUMS="${RUNTIME_CHECKSUMS:-${SCRIPT_DIR}/runtime-checksums.txt}"
+REQUIRE_RUNTIME_CHECKSUMS="${REQUIRE_RUNTIME_CHECKSUMS:-false}"
+
+# Checks a downloaded runtime archive against its SHA-256 before it is unpacked.
+#   $1  name of the archive in runtime-checksums.txt
+#   $2  the downloaded file
+#   $3  a SHA-256 given by the operator for a version the list does not hold
+# An archive without a known SHA-256 is unpacked with a warning, or refused
+# with REQUIRE_RUNTIME_CHECKSUMS=true.
+verify_download() {
+    local name="$1" file="$2" expected="${3:-}"
+    if [ -z "$expected" ] && [ -f "$RUNTIME_CHECKSUMS" ]; then
+        expected=$(awk -v name="$name" '$1 !~ /^#/ && $2 == name { print $1; exit }' "$RUNTIME_CHECKSUMS")
+    fi
+    if [ -z "$expected" ]; then
+        if [ "$REQUIRE_RUNTIME_CHECKSUMS" = "true" ]; then
+            echo "ERROR: No SHA-256 is known for $name and REQUIRE_RUNTIME_CHECKSUMS is set; it is not unpacked."
+            return 1
+        fi
+        echo "WARNING: No SHA-256 is known for $name; it is unpacked unchecked. Give its SHA-256 (PYTHON_SHA256, NODE_SHA256 or BUN_SHA256) to check it."
+        return 0
+    fi
+    if ! echo "${expected}  ${file}" | sha256sum -c - >/dev/null 2>&1; then
+        echo "ERROR: $name does not have the SHA-256 ${expected}; it is not unpacked."
+        return 1
+    fi
+    echo "Checked the SHA-256 of $name"
+}
+ARTIFACT_RUNTIME="${ARTIFACT_RUNTIME:-${SCRIPT_DIR}/artifact-runtime}"
 
 load_js_packages() {
     if [ ! -f "$JS_PACKAGE_MANIFEST" ]; then
@@ -87,6 +116,7 @@ echo "=============================================="
 echo ""
 
 packages_ready() {
+    [ -f "/pkgs/python/${PYTHON_VERSION}/lib/python${PYTHON_SITE_VERSION}/.sandbox-pipe-runtime-v1" ] &&
     [ -f "/pkgs/python/${PYTHON_VERSION}/.package-installed" ] &&
     [ -d "/pkgs/python/${PYTHON_VERSION}/lib/python${PYTHON_SITE_VERSION}/site-packages/PIL" ] &&
     [ -d "/pkgs/python/${PYTHON_VERSION}/lib/python${PYTHON_SITE_VERSION}/site-packages/markitdown" ] &&
@@ -100,8 +130,66 @@ packages_ready() {
     [ -f "/pkgs/bash/${BASH_PACKAGE_VERSION}/.package-installed" ]
 }
 
+write_node_launcher() {
+    local destination="$1"
+    local launcher
+    launcher="$(mktemp "${destination}/.run.XXXXXX")"
+    cat > "$launcher" << 'EOF'
+#!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODULE_DIR="${SCRIPT_DIR}/node_modules"
+if [ -d "$MODULE_DIR" ]; then
+    if [ -L /mnt/data/node_modules ]; then
+        LINK_TARGET="$(readlink -m /mnt/data/node_modules)"
+        if [ "$LINK_TARGET" != "$MODULE_DIR" ]; then
+            case "$LINK_TARGET" in
+                "${SCRIPT_DIR%/*/*}/"*/node_modules)
+                    ln -sfnT "$MODULE_DIR" /mnt/data/node_modules ;;
+            esac
+        fi
+    elif [ ! -e /mnt/data/node_modules ]; then
+        ln -s "$MODULE_DIR" /mnt/data/node_modules 2>/dev/null || true
+    fi
+fi
+"${SCRIPT_DIR}/bin/node" "$@"
+EOF
+    chmod 0755 "$launcher"
+    mv -f "$launcher" "${destination}/run"
+}
+
+write_bun_launcher() {
+    local destination="$1"
+    local launcher
+    launcher="$(mktemp "${destination}/.run.XXXXXX")"
+    cat > "$launcher" << 'EOF'
+#!/bin/bash
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MODULE_DIR="${SCRIPT_DIR}/node_modules"
+if [ -d "$MODULE_DIR" ]; then
+    if [ -L /mnt/data/node_modules ]; then
+        LINK_TARGET="$(readlink -m /mnt/data/node_modules)"
+        if [ "$LINK_TARGET" != "$MODULE_DIR" ]; then
+            case "$LINK_TARGET" in
+                "${SCRIPT_DIR%/*/*}/"*/node_modules)
+                    ln -sfnT "$MODULE_DIR" /mnt/data/node_modules ;;
+            esac
+        fi
+    elif [ ! -e /mnt/data/node_modules ]; then
+        ln -s "$MODULE_DIR" /mnt/data/node_modules 2>/dev/null || true
+    fi
+fi
+"${SCRIPT_DIR}/bun" run "$@"
+EOF
+    chmod 0755 "$launcher"
+    mv -f "$launcher" "${destination}/run"
+}
+
 if [ -f "$MARKER_FILE" ] && [ "$FORCE_REBUILD" != "true" ]; then
     if packages_ready; then
+        write_node_launcher "/pkgs/node/${NODE_VERSION}"
+        write_bun_launcher "/pkgs/bun/${BUN_VERSION}"
+        # Has a version of its own, so an update does not reinstall the rest.
+        bash "${ARTIFACT_RUNTIME}/install.sh" "/pkgs/bun/${BUN_VERSION}"
         echo "Packages already initialized (marker file exists)"
         echo "Set FORCE_REBUILD=true to force reinstall"
         echo ""
@@ -133,11 +221,13 @@ rm -f "$PKG_DEST/.package-installed"
 
 cd /tmp
 wget -q "https://www.python.org/ftp/python/${PYTHON_VERSION}/Python-${PYTHON_VERSION}.tar.xz"
+verify_download "Python-${PYTHON_VERSION}.tar.xz" "Python-${PYTHON_VERSION}.tar.xz" "${PYTHON_SHA256:-}"
 tar xf "Python-${PYTHON_VERSION}.tar.xz"
 cd "Python-${PYTHON_VERSION}"
 ./configure --prefix="$PKG_DEST" --enable-optimizations 2>/dev/null
 make -j$(nproc)
 make install
+"${PKG_DEST}/bin/python3" "${SCRIPT_DIR}/python-runtime/install.py"
 cd /tmp
 rm -rf /tmp/Python-${PYTHON_VERSION}*
 
@@ -286,7 +376,8 @@ esac
 if [ -n "$NODE_ARCH" ]; then
     NODE_URL="https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
     cd /tmp
-    if curl -fsSL "$NODE_URL" -o node.tar.xz; then
+    if curl -fsSL "$NODE_URL" -o node.tar.xz &&
+        verify_download "node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz" node.tar.xz "${NODE_SHA256:-}"; then
         if tar -xJf node.tar.xz --strip-components=1 -C "$NODE_DEST"; then
             rm -f node.tar.xz
 
@@ -299,16 +390,7 @@ if [ -n "$NODE_ARCH" ]; then
 }
 EOF
 
-            cat > "$NODE_DEST/run" << 'EOF'
-#!/bin/bash
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODULE_DIR="${SCRIPT_DIR}/node_modules"
-if [ -d "$MODULE_DIR" ] && [ ! -e /mnt/data/node_modules ]; then
-    ln -s "$MODULE_DIR" /mnt/data/node_modules 2>/dev/null || true
-fi
-"${SCRIPT_DIR}/bin/node" "$@"
-EOF
-            chmod +x "$NODE_DEST/run"
+            write_node_launcher "$NODE_DEST"
 
             {
                 echo "PATH=${NODE_DEST}/bin:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:."
@@ -394,7 +476,8 @@ esac
 if [ -n "$BUN_ARCH" ]; then
     BUN_URL="https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${BUN_ARCH}.zip"
     cd /tmp
-    if curl -fsSL "$BUN_URL" -o bun.zip; then
+    if curl -fsSL "$BUN_URL" -o bun.zip &&
+        verify_download "bun-v${BUN_VERSION}-linux-${BUN_ARCH}.zip" bun.zip "${BUN_SHA256:-}"; then
         if unzip -o bun.zip && mv bun-linux-${BUN_ARCH}/bun "$BUN_DEST/"; then
             chmod +x "$BUN_DEST/bun"
             rm -rf bun.zip bun-linux-${BUN_ARCH}
@@ -411,16 +494,7 @@ if [ -n "$BUN_ARCH" ]; then
 }
 EOF
 
-            cat > "$BUN_DEST/run" << 'EOF'
-#!/bin/bash
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-MODULE_DIR="${SCRIPT_DIR}/node_modules"
-if [ -d "$MODULE_DIR" ] && [ ! -e /mnt/data/node_modules ]; then
-    ln -s "$MODULE_DIR" /mnt/data/node_modules 2>/dev/null || true
-fi
-"${SCRIPT_DIR}/bun" run "$@"
-EOF
-            chmod +x "$BUN_DEST/run"
+            write_bun_launcher "$BUN_DEST"
 
             {
                 echo "PATH=${BUN_DEST}:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:."
@@ -486,6 +560,14 @@ elif [ "$BUN_INSTALLED" = true ]; then
     INSTALL_FAILED=true
 else
     echo "Skipping Bun package installation because Bun was not installed"
+fi
+
+# ==============================
+# Install the artifact build program
+# ==============================
+if [ "$BUN_INSTALLED" = true ] && ! bash "${ARTIFACT_RUNTIME}/install.sh" "$BUN_DEST"; then
+    echo "ERROR: Installing the artifact build program failed"
+    INSTALL_FAILED=true
 fi
 
 # ==============================

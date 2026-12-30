@@ -34,6 +34,7 @@ import {
     createProgrammaticPayload,
     extractPendingFromControlPayload,
     extractPendingFromStdout,
+    toolDefinitionError,
 } from '../preamble';
 import { findBashToolNameCollision } from '../preamble-bash';
 import type { LCTool } from '../preamble';
@@ -46,6 +47,8 @@ import {
 import { getCredentialId, getPrincipalOrReject } from '../auth/principal';
 import { principalWorkspaceInstanceId } from '../bridge/workspace-instance';
 import { getExecutionIdentity } from '../execution-identity';
+import { admit, leaveFailed, refuseLargeCode } from './shares';
+import { leaving } from '../active';
 import { PROGRAMMATIC_RUNTIME_SESSION_EXEMPTION } from '../runtime-session/job-policy';
 import {
   jobsSubmitted,
@@ -92,7 +95,11 @@ import {
   CODEAPI_BRIDGE_WORKSPACE_HEADER,
   resolveBridgeWorkerSelection,
 } from '../bridge/selection';
-import { isValidBridgeWorkerId, BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_INPUT_FILES } from '../../../packages/code/src/protocol';
+import {
+  isValidBridgeWorkerId,
+  isValidLinkedWorktreeName,
+  BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_INPUT_FILES,
+} from '../../../packages/code/src/protocol';
 import logger from '../logger';
 import {
   type ExecutionState,
@@ -315,7 +322,7 @@ function waitForExecutionState(
                 () =>
                     axios.get<BlockingPendingState>(
           `${env.TOOL_CALL_SERVER_URL}/sessions/${id}/pending`,
-          { headers: internalServiceHeaders() },
+          { maxRedirects: 0, headers: internalServiceHeaders() },
         ),
         'Get pending tool calls',
       );
@@ -431,7 +438,6 @@ async function runReplayIteration(
     job = await queue.add(
       Jobs.execute,
       {
-        code: state.userCode ?? '',
         userId,
         payload: sandboxSecurity.payload,
         apiKeyId,
@@ -505,6 +511,7 @@ async function handleReplayInitial(
     bridgeWorkerId?: string;
     workspaceId?: string;
     workspaceInstanceId?: string;
+    workspaceWorktree?: string;
   },
   cancellation: ReplayRequestCancellation,
 ): Promise<void> {
@@ -514,6 +521,7 @@ async function handleReplayInitial(
     bridgeWorkerId,
     workspaceId,
     workspaceInstanceId,
+    workspaceWorktree,
   } = params;
     const { code, tools, user_id, files } =
         req.body as t.ProgrammaticRequestBody;
@@ -575,6 +583,11 @@ async function handleReplayInitial(
     res.status(400).json({
       error: `Too many tools provided (${tools.length}). Maximum is ${MAX_TOOLS_PER_REQUEST}.`,
     });
+    return;
+  }
+  const invalidTool = toolDefinitionError(tools);
+  if (invalidTool != null) {
+    res.status(400).json({ error: invalidTool });
     return;
   }
   if (Array.isArray(files)) {
@@ -671,6 +684,7 @@ async function handleReplayInitial(
     bridgeWorkerId,
     workspaceId,
     workspaceInstanceId,
+    workspaceWorktree,
     executionProfile: env.EXECUTION_PROFILE,
     executionProfileSource: env.EXECUTION_PROFILE_SOURCE,
     sandboxBackend: resolveReplayStateSandboxBackend({
@@ -1266,7 +1280,7 @@ router.post(
 router.post(
     '/exec/programmatic',
     executionLimiter,
-    async (req: t.AuthenticatedRequest, res) => {
+    (req: t.AuthenticatedRequest, res) => leaving(async (entered) => {
   const principal = getPrincipalOrReject(req, res);
   if (!principal) return;
   const apiKeyId = getCredentialId(req);
@@ -1289,9 +1303,13 @@ router.post(
   }
   const requestedLanguage: unknown = rawBody.language ?? rawBody.lang;
   let bridgeWorkerId: string | undefined;
+  // A run on the person's own connected computer uses none of the shared sandboxes.
+  let ownComputer = false;
   let workspaceId: string | undefined;
   let workspaceInstanceId: string | undefined;
+  let workspaceWorktree: string | undefined;
   if (continuation_token == null || continuation_token === '') {
+    if (typeof rawBody.code === 'string' && refuseLargeCode(rawBody.code, res)) return;
     try {
       const bridgeSelection = resolveBridgeWorkerSelection({
         backend: env.SANDBOX_BACKEND,
@@ -1305,6 +1323,7 @@ router.post(
         (bridgeSelection != null && !env.BRIDGE_DYNAMIC_WORKERS)
           ? bridgeSelection.workerId
           : undefined;
+      ownComputer = bridgeSelection?.explicit === true;
       const requestedWorkspaceId = req
         .header(CODEAPI_BRIDGE_WORKSPACE_HEADER)
         ?.trim();
@@ -1340,6 +1359,15 @@ router.post(
           tenantId: principal.tenantId,
           principalId: principal.userId,
         });
+      }
+      const requestedWorktree = rawBody.workspace_worktree;
+      if (requestedWorktree !== undefined) {
+        if (workspaceId == null || !isValidLinkedWorktreeName(requestedWorktree)) {
+          return res.status(400).json({
+            error: 'Invalid code workspace worktree',
+          });
+        }
+        workspaceWorktree = requestedWorktree;
       }
     } catch (error) {
       if (error instanceof BridgeWorkerSelectionError) {
@@ -1432,6 +1460,11 @@ router.post(
                         .json({ error: 'Invalid continuation token' });
       }
       const existing = await getExecutionState(decoded.execution_id);
+      /* The next step of a run that was admitted is counted and never refused:
+       * a refusal here would fail the whole run. With dynamic workers a stored
+       * worker is always the caller's own. */
+      const own = existing?.bridgeWorkerId != null && env.BRIDGE_DYNAMIC_WORKERS;
+      if (!own && !(await admit(req, res, userId, entered, true))) return;
       if (existing?.mode === 'replay') {
         return await handleReplayContinuation(req, res, {
           apiKeyId,
@@ -1451,6 +1484,7 @@ router.post(
         error: 'language "bash" is only supported when PTC_MODE=replay',
       });
     }
+    if (!ownComputer && !(await admit(req, res, userId, entered))) return;
     if (env.PTC_MODE === 'replay') {
       return await handleReplayInitial(req, res, {
         apiKeyId,
@@ -1458,6 +1492,7 @@ router.post(
         bridgeWorkerId,
         workspaceId,
         workspaceInstanceId,
+        workspaceWorktree,
       }, cancellation);
     }
     if (workspaceId != null) {
@@ -1491,7 +1526,7 @@ router.post(
       });
     }
   }
-    },
+    }, leaveFailed),
 );
 
 // ---------------------------------------------------------------------------
@@ -1580,7 +1615,7 @@ async function handleBlocking(
             error_message: r.error_message,
           })),
                         },
-                        { headers: internalServiceHeaders() },
+                        { maxRedirects: 0, headers: internalServiceHeaders() },
                     ),
         'Submit tool results',
       );
@@ -1646,6 +1681,10 @@ async function handleBlocking(
     return res.status(400).json({
       error: `Too many tools provided (${tools.length}). Maximum is ${MAX_TOOLS_PER_REQUEST}.`,
     });
+  }
+  const invalidTool = toolDefinitionError(tools);
+  if (invalidTool != null) {
+    return res.status(400).json({ error: invalidTool });
   }
   if (Array.isArray(files)) {
     const collision = files.find(f => isReservedPtcFilename(f.name));
@@ -1765,7 +1804,7 @@ async function handleBlocking(
           timeout,
           tools,
                         },
-                        { headers: internalServiceHeaders() },
+                        { maxRedirects: 0, headers: internalServiceHeaders() },
                     ),
         'Create Tool Call Server session',
       );
@@ -1823,7 +1862,6 @@ async function handleBlocking(
         const job = await pyQueue.add(
             Jobs.execute,
             {
-      code,
       userId,
       payload: sandboxSecurity.payload,
       apiKeyId,

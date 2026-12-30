@@ -5,16 +5,24 @@ import { access, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { WorkspaceToolError } from './workspace.js';
+import {
+  commandFailureDiagnostic,
+  commandSetupFailureDiagnostic,
+  readCommandFailureDiagnostic,
+} from './command-diagnostics.js';
+import type { CommandFailureReason, CommandSetupStage } from './command-diagnostics.js';
 import { NATIVE_PROGRAMMATIC_COMMAND } from './native-programmatic.js';
+import { stopProcessTree } from './process-tree.js';
+import { RUNTIME_ARGS } from './runtime-args.js';
 import {
     BRIDGE_WORKSPACE_COMMAND_MAX_TIMEOUT_MS,
     BRIDGE_WORKSPACE_PROGRAMMATIC_MAX_FILES,
     isWorkspaceToolRequest,
-    isWorkspaceToolResult,
+    isMeasuredWorkspaceToolResult,
 } from './protocol.js';
 import type { ChildProcess, ForkOptions } from 'node:child_process';
 import type { NativeSrtWorkspaceCommandSandboxOptions } from './native-sandbox.js';
-import type { WorkspaceCommandSandbox } from './workspace.js';
+import type { WorkspaceCommandContext, WorkspaceCommandSandbox } from './workspace.js';
 import type {
   BridgeWorkspaceProgrammaticRequest,
   WorkspaceExecuteCommandRequest,
@@ -171,15 +179,38 @@ export function nativeExecutorEnvironment(
 /** The executor process was lost, refused a send, or stalled past its
  * deadline, as opposed to a failure the executor reported explicitly. */
 class NativeExecutorUnavailableError extends WorkspaceToolError {
-  constructor(mutation: boolean) {
+  constructor(mutation: boolean, reason: CommandFailureReason = 'executor_unavailable') {
         super(
             'Native executor is unavailable',
             'COMMAND_UNAVAILABLE',
             mutation,
+            mutation,
+            commandFailureDiagnostic('executor_transport', reason),
         );
     this.name = 'NativeExecutorUnavailableError';
   }
 }
+
+/**
+ * The executor stopped answering at the command deadline, and the worker then proved that
+ * the command and every process it started had exited (see `stopProcessTree`). This is an
+ * ordinary failed command: what it wrote before stopping stays, and the lane needs no quarantine.
+ */
+export class NativeExecutorStoppedError extends WorkspaceToolError {
+  constructor() {
+    super(
+      'The command stopped responding at its deadline; the worker killed it and confirmed that every process it started has exited. Changes it made before then remain.',
+      'COMMAND_UNAVAILABLE',
+      true,
+      false,
+      commandFailureDiagnostic('executor_transport', 'rpc_timeout'),
+    );
+    this.name = 'NativeExecutorStoppedError';
+  }
+}
+
+/** Time to stop a silent executor's process tree before falling back to quarantine. */
+const TREE_STOP_BUDGET_MS = 5_000;
 
 /** One persistent, process-isolated SRT manager per workspace. No automatic
  * restart/replay: losing IPC after execution starts is an ambiguous mutation. */
@@ -190,6 +221,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   private active?: Promise<unknown>;
   private closing?: Promise<void>;
   private failed = false;
+  /** The executor reported that every process its commands start stays beneath it. */
+  private commandTreeContained = false;
   private terminationTimer?: ReturnType<typeof setTimeout>;
   private programmaticExecutables?: Promise<{
     shellPath: string;
@@ -201,6 +234,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     reject(error: Error): void;
     mutation: boolean;
     commit?(): void;
+    /** Its watchdog fired: a late reply no longer decides the outcome. */
+    expired?: boolean;
   };
 
   constructor(
@@ -220,6 +255,13 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     return setTimeout(callback, timeoutMs);
   }
 
+  /** Overridable only for deterministic tests. Resolves true only on proof that the tree stopped. */
+  protected async stopCommandTree(): Promise<boolean> {
+    const child = this.child;
+    if (child?.pid == null || child.exitCode !== null || child.signalCode !== null) return false;
+    return await stopProcessTree(child.pid, Date.now() + TREE_STOP_BUDGET_MS);
+  }
+
   async prepare(): Promise<void> {
     if (this.failed || this.closing) throw this.unavailable(false);
     if (this.ready) return this.ready;
@@ -227,8 +269,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     return this.ready;
   }
 
-  private unavailable(mutation: boolean): WorkspaceToolError {
-    return new NativeExecutorUnavailableError(mutation);
+  private unavailable(mutation: boolean, reason?: CommandFailureReason): WorkspaceToolError {
+    return new NativeExecutorUnavailableError(mutation, reason);
   }
 
   private async resolveProgrammaticExecutables(): Promise<{
@@ -251,7 +293,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       new URL('./native-process-child.js', import.meta.url),
       [],
       {
-        execArgv: [],
+        execArgv: [...RUNTIME_ARGS],
                 env: nativeExecutorEnvironment(
                     this.options.environment ?? process.env,
                 ),
@@ -271,6 +313,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
         errorMessage?: unknown;
         fatal?: unknown;
         phase?: unknown;
+        diagnostic?: unknown;
       };
       if (
         !message ||
@@ -279,7 +322,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       )
         return;
       const pending = this.pending;
-      if (!pending) return;
+      if (!pending || pending.expired) return;
       if (message.phase === 'commit') {
         pending.mutation = true;
         const commit = pending.commit;
@@ -323,13 +366,15 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
             code,
             mutationMayHaveCommitted,
             mutationMayHaveCommitted && !processTerminationConfirmed,
+            readCommandFailureDiagnostic(message.diagnostic) ?? commandFailureDiagnostic('dispatch', 'executor_rejected'),
           ),
         );
       }
     });
     const lost = () => {
       this.failed = true;
-      this.pending?.reject(this.unavailable(this.pending.mutation));
+      if (this.pending?.expired) return;
+      this.pending?.reject(this.unavailable(this.pending.mutation, 'executor_lost'));
     };
     child.on('error', lost);
     child.on('exit', lost);
@@ -343,8 +388,11 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       homeDirectory,
       shellPath,
       programmaticFileUpstream,
+      linkedWorktree,
+      resources,
+      commandResources,
     } = this.options;
-    await this.rpc(
+    const prepared = await this.rpc(
       'prepare',
       {
         options: {
@@ -356,6 +404,9 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           homeDirectory,
           shellPath,
           programmaticFileUpstream,
+          linkedWorktree,
+          resources,
+          commandResources,
           variables: this.options.maskedEnvironment?.variables,
         },
       },
@@ -366,11 +417,15 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       this.terminate();
       throw error;
     });
+    this.commandTreeContained =
+      typeof prepared === 'object' && prepared !== null &&
+      'commandTreeContained' in prepared && prepared.commandTreeContained === true;
   }
 
   async execute(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    context?: WorkspaceCommandContext,
   ): Promise<WorkspaceExecuteCommandResult> {
     if (
       !isWorkspaceToolRequest(request) ||
@@ -383,7 +438,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     }
     if (this.active || this.closing || this.failed)
       throw this.unavailable(false);
-    const active = this.executeOnce(request, signal);
+    const active = this.executeOnce(request, signal, context);
     this.active = active;
     try {
       return await active;
@@ -403,6 +458,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
       throw new WorkspaceToolError(
         'Native programmatic file transport is unavailable',
         'COMMAND_UNAVAILABLE',
+        false, false,
+        commandFailureDiagnostic('programmatic_preflight', 'prerequisite_failed'),
       );
     }
         const active = this.executeProgrammaticOnce(
@@ -431,16 +488,20 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     let credentials: Record<string, string> | undefined;
     let wrappedCommand: string | undefined;
     let programmaticExecutables: { shellPath: string; jqPath: string };
+    let setupStage: CommandSetupStage = 'sandbox_startup';
     try {
       await this.prepare();
       if (signal?.aborted) throw new Error('aborted');
+      setupStage = 'programmatic_preflight';
       programmaticExecutables = await this.resolveProgrammaticExecutables();
       if (signal?.aborted) throw new Error('aborted');
+      setupStage = 'credential_resolution';
       credentials = await this.options.maskedEnvironment?.resolve(
         signal,
         this.options.workspaceRoot,
       );
       if (signal?.aborted) throw new Error('aborted');
+      setupStage = 'command_wrapping';
       wrappedCommand = this.options.maskedEnvironment?.wrapCommand?.(
         NATIVE_PROGRAMMATIC_COMMAND,
         process.platform,
@@ -454,11 +515,13 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           'EXECUTION_ABORTED',
         );
       }
+      const diagnostic = commandSetupFailureDiagnostic(setupStage, error);
       throw error instanceof WorkspaceToolError
-        ? new WorkspaceToolError(error.message, error.code, false)
+        ? new WorkspaceToolError(error.message, error.code, false, false, error.commandDiagnostic ?? diagnostic)
         : new WorkspaceToolError(
             'Native programmatic executor setup failed before dispatch',
             'COMMAND_UNAVAILABLE',
+            false, false, diagnostic,
           );
     }
     const result = await this.rpc(
@@ -522,6 +585,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
   private async executeOnce(
     request: WorkspaceExecuteCommandRequest,
     signal?: AbortSignal,
+    { commandDeadlineAtMs, secrets }: WorkspaceCommandContext = {},
   ): Promise<WorkspaceExecuteCommandResult> {
     if (signal?.aborted)
             throw new WorkspaceToolError(
@@ -530,12 +594,15 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
             );
     let credentials: Record<string, string> | undefined;
     let wrappedCommand: string | undefined;
+    let setupStage: CommandSetupStage = 'sandbox_startup';
     try {
       await this.prepare();
       if (signal?.aborted) throw new Error('aborted');
       const cwd = resolve(this.options.workspaceRoot, request.cwd ?? '.');
+      setupStage = 'credential_resolution';
       credentials = await this.options.maskedEnvironment?.resolve(signal, cwd);
       if (signal?.aborted) throw new Error('aborted');
+      setupStage = 'command_wrapping';
       wrappedCommand = this.options.maskedEnvironment?.wrapCommand?.(
         request.command,
         process.platform,
@@ -550,17 +617,21 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
                     'Command aborted',
                     'EXECUTION_ABORTED',
                 );
+      const diagnostic = commandSetupFailureDiagnostic(setupStage, error);
       throw error instanceof WorkspaceToolError
-        ? new WorkspaceToolError(error.message, error.code, false)
+        ? new WorkspaceToolError(error.message, error.code, false, false, error.commandDiagnostic ?? diagnostic)
         : new WorkspaceToolError(
             'Native executor setup failed before dispatch',
             'COMMAND_UNAVAILABLE',
+            false, false, diagnostic,
           );
     }
+    const remaining = commandDeadlineAtMs == null ? Infinity : commandDeadlineAtMs - Date.now();
+    if (remaining < 1) throw new WorkspaceToolError('Command deadline elapsed before dispatch', 'COMMAND_TIMEOUT');
     const result = await this.rpc(
       'execute',
-      { request, credentials, wrappedCommand },
-      (request.timeoutMs ?? 30_000) + 5_000,
+      { request, credentials, wrappedCommand, commandDeadlineAtMs, secrets },
+      Math.min(request.timeoutMs ?? 30_000, remaining) + 5_000,
       true,
       signal,
     );
@@ -571,7 +642,7 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
         true,
       );
     }
-    if (!isWorkspaceToolResult(request, result)) {
+    if (!isMeasuredWorkspaceToolResult(request, result)) {
       this.failed = true;
       this.terminate();
       throw this.unavailable(true);
@@ -606,8 +677,19 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
           if (timer) clearTimeout(timer);
           timer = this.scheduleRpcTimeout(() => {
             this.failed = true;
-            this.terminate();
-            reject(this.unavailable(this.pending?.mutation ?? mutation));
+            const pending = this.pending;
+            const expire = (): void => {
+              reject(this.unavailable(pending?.mutation ?? mutation, 'rpc_timeout'));
+              this.terminate();
+            };
+            if (type !== 'execute' || !this.commandTreeContained || !pending) return expire();
+            // A silent executor leaves the command's outcome unknown unless its whole tree is proven stopped.
+            pending.expired = true;
+            void this.stopCommandTree().then((stopped) => {
+              if (!stopped) return expire();
+              reject(new NativeExecutorStoppedError());
+              this.terminate();
+            }, expire);
           }, timeoutMs);
         };
         this.pending = {
@@ -623,8 +705,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
         signal?.addEventListener('abort', abort, { once: true });
         const sendFailed = () => {
           this.failed = true;
+          reject(this.unavailable(mutation, 'send_failed'));
           this.terminate();
-          reject(this.unavailable(mutation));
         };
         try {
                     child.send({ type, id, ...payload }, error => {
@@ -675,6 +757,8 @@ export class NativeProcessWorkspaceCommandSandbox implements WorkspaceCommandSan
     this.terminationTimer = setTimeout(() => child.kill('SIGKILL'), 6000);
     this.terminationTimer.unref();
     child.once('exit', () => clearTimeout(this.terminationTimer));
+    // A connected executor leaves SIGTERM to its parent; disconnecting starts its shutdown.
+    if (child.connected) child.disconnect();
     child.kill('SIGTERM');
   }
 }

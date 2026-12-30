@@ -49,11 +49,70 @@ use it outside local development.
 
 ## Production deployment notes
 
+**Runner shutdown.** Set `workerSandbox.sandboxRunner.gracefulDrain.enabled=true`
+to stop accepting executions before termination. Readiness fails during drain;
+liveness keeps the existing workspace, file-descriptor, and guest-clock checks.
+The preStop hook and SIGTERM share one drain deadline. Defaults are a 5-second
+minimum wait, a 45-second execution deadline, and a 60-second pod grace period.
+Use the `gracefulDrain` settings rather than environment overrides; the chart
+requires the grace period to exceed the drain deadline by more than 5 seconds.
+The worker retries only a `503` with `error: runner_draining`, at most twice;
+network failures and ambiguous execution results are not retried.
+The advertised retry delay covers the propagation floor; both settings must
+fit the worker's 5-second maximum delay. With defaults, `Retry-After` is 5.
+The preStop exec hook signs a request with a per-pod Ed25519 private key on the
+host. Only its public verifier enters the guest. Remote requests without that
+signature, including signatures from another pod, cannot activate drain.
+
+Validate first in a development cluster: start an execution with a known result,
+terminate its runner while it is active, and confirm the result arrives once,
+readiness fails, new work reaches a ready runner, and the old pod exits within
+its grace period. Repeat with an execution exceeding the drain deadline to
+verify bounded shutdown. Promote to staging, repeat these checks, then promote
+to production. A successful health check alone does not validate active drain.
+
 This chart deploys the full service stack on a single cluster and is the
 supported path for self-hosting. A few things are intentionally left to your
 platform rather than templated here: external ingress/service mesh, KEDA-style
 queue-depth autoscaling, and cloud-IAM secret delivery (the env hooks below
 cover all of them).
+
+**Prometheus scraping.** With `metrics.enabled=true` and
+`workerSandbox.enabled=true`, separate PodMonitors scrape the service-worker's `health` port and the sandbox-runner's
+`sandbox` port at `/metrics`. Only the latter exports
+`codeapi_sandbox_post_cleanup_*` metrics. Both inherit `metrics.interval` and
+`metrics.scrapeTimeout`. Install the Prometheus Operator PodMonitor CRD and
+configure Prometheus to discover this release's PodMonitors and namespace.
+
+The default NetworkPolicy allows runner ingress only from service-worker pods.
+To permit scraping with `networkPolicy.enabled=true`, explicitly match your
+trusted Prometheus namespace **and** pod labels in one peer, for example:
+
+```yaml
+metrics:
+  enabled: true
+  sandboxRunner:
+    ingressFrom:
+      - namespaceSelector:
+          matchLabels:
+            kubernetes.io/metadata.name: observability
+        podSelector:
+          matchLabels:
+            app.kubernetes.io/name: prometheus
+```
+
+Replace the example labels with those of your scraper. The default empty list
+adds no access, even when metrics are enabled. This rule is rendered only while
+metrics and the worker/sandbox tier are enabled. It uses the configured runner
+port and does not change sandbox egress. Any policies on the Prometheus side
+must also allow the scrape connection. When chart network policies are disabled,
+allow scraping through your platform's policies instead.
+
+NetworkPolicy cannot restrict access to an HTTP path. These peers can reach the
+runner's execution endpoint as well, so do not use unrestricted peers such as
+`{}` or disable execution-manifest verification to enable scraping. No extra
+Service or externally exposed port is created. Chart upgrades do not modify
+runner images or require changes to stored session state for this scrape wiring.
 
 **Pairing-fence rollbacks.** Do not use a direct `helm rollback` from a chart
 revision containing the bridge pairing fence to an older revision. Helm runs
